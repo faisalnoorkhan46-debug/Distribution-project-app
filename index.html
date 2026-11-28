@@ -273,23 +273,33 @@ function openPdf(title, subtitle, head, body, foot, rightCols){
   if(!window.jspdf || !window.jspdf.jsPDF) return alert('PDF library load nahi hui. Internet check kar ke page refresh (Ctrl+F5) karein.');
   const { jsPDF } = window.jspdf;
   const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
-  let nameX = 40;
+  // Header beech mein: logo, company ka naam, report ka title, tafseel
+  const pageW = doc.internal.pageSize.getWidth();
+  let y = 30, hasLogo = false;
   if(CURRENT_USER_ROLE !== 'super_admin' && INV_CFG.logo){
     try {
-      let lh = Math.min(36, Number(INV_CFG.logoH) || 36), lw = (Number(INV_CFG.logoW) || lh) * lh / (Number(INV_CFG.logoH) || lh);
-      doc.addImage(INV_CFG.logo, /^data:image\/png/.test(INV_CFG.logo) ? 'PNG' : 'JPEG', 40, 20, lw, lh);
-      nameX = 40 + lw + 10;
-    } catch(e) { nameX = 40; }
+      let lh = Math.min(48, Number(INV_CFG.logoH) || 48), lw = (Number(INV_CFG.logoW) || lh) * lh / (Number(INV_CFG.logoH) || lh);
+      if(lw > 220){ lh = lh * 220 / lw; lw = 220; }
+      doc.addImage(INV_CFG.logo, /^data:image\/png/.test(INV_CFG.logo) ? 'PNG' : 'JPEG', (pageW - lw) / 2, y, lw, lh);
+      y += lh + 20;
+      hasLogo = true;
+    } catch(e) { hasLogo = false; }
   }
-  doc.setFontSize(15); doc.text(brandName() || 'QNH ENTERPRISES', nameX, 42);
-  doc.setFontSize(12); doc.text(String(title), 40, 62);
+  if(!hasLogo) y = 44;
+  doc.setFontSize(15); doc.text(brandName() || 'QNH ENTERPRISES', pageW / 2, y, { align: 'center' });
+  y += 22;
+  doc.setFontSize(12); doc.text(String(title), pageW / 2, y, { align: 'center' });
+  y += 15;
   doc.setFontSize(8.5); doc.setTextColor(100);
-  doc.text(String(subtitle || '') + '   |   Generated: ' + new Date().toLocaleString(), 40, 78, { maxWidth: 515 });
+  let subLines = doc.splitTextToSize(String(subtitle || '') + '   |   Generated: ' + new Date().toLocaleString(), 515);
+  doc.text(subLines, pageW / 2, y, { align: 'center' });
+  y += subLines.length * 10 + 6;
+  let tableStartY = y + 4;
   doc.setTextColor(0);
   let colStyles = {};
   (rightCols || []).forEach(i => { colStyles[i] = { halign: 'right' }; });
   doc.autoTable({
-    startY: 92, head: [head], body: body, foot: foot ? [foot] : undefined, showFoot: 'lastPage',
+    startY: tableStartY, head: [head], body: body, foot: foot ? [foot] : undefined, showFoot: 'lastPage',
     styles: { fontSize: 9, cellPadding: 4 }, headStyles: { fillColor: [15, 23, 42] },
     footStyles: { fillColor: [241, 245, 249], textColor: 20, fontStyle: 'bold' }, columnStyles: colStyles,
     margin: { left: 40, right: 40 }
@@ -1135,7 +1145,7 @@ function renderBrand(){
     else if(LOGGED_IN_STAFF) h.innerText = (nm ? nm + ' | ' : '') + 'Staff (' + LOGGED_IN_STAFF.role + ')';
     else h.innerText = nm;
   }
-  if(nm) document.title = nm + ' - Distribution System';
+  if(nm) document.title = nm + ' - QNH Dist: System';
 }
 
 // Invoice par logo
@@ -1498,7 +1508,7 @@ function renderMainLayout(){
   document.getElementById('appContainer').innerHTML = `
     <div class="flex min-h-screen">
       <aside id="sidebar" class="w-[270px] bg-white border-r p-5 flex flex-col fixed md:static inset-y-0 left-0 z-50 transform -translate-x-full md:translate-x-0 transition-transform duration-300">
-        <div class="flex items-center gap-3 mb-6"><div id="brandLogo" class="shrink-0"></div><div class="min-w-0"><div id="brandName" class="font-bold leading-tight break-words"></div><div class="text-[11px] text-slate-500">${CURRENT_USER_ROLE === 'super_admin' ? 'Super Admin Panel' : (LOGGED_IN_STAFF ? LOGGED_IN_STAFF.role + ' Portal' : 'Distribution System')}</div></div></div>
+        <div class="flex items-center gap-3 mb-6"><div id="brandLogo" class="shrink-0"></div><div class="min-w-0"><div id="brandName" class="font-bold leading-tight break-words"></div><div class="text-[11px] text-slate-500">${CURRENT_USER_ROLE === 'super_admin' ? 'Super Admin Panel' : 'QNH Dist: System'}</div></div></div>
         <nav id="sideNav" class="space-y-1.5 flex-1 overflow-y-auto pr-1 max-h-[calc(100vh-180px)]"></nav>
         <div class="pt-4 border-t space-y-3">
           <button onclick="handleLogout()" class="w-full text-left px-3.5 py-2.5 rounded-xl flex gap-3 text-[14px] text-red-600 hover:bg-red-50 font-bold items-center"><span>🚪</span> Logout</button>
