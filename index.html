@@ -1193,6 +1193,63 @@ function removeLogo(){
   renderView();
 }
 
+let NUM_EDIT_ID = null;
+// ==================== INVOICE NUMBERING (Super Admin, har client ke liye) ====================
+function numPreview(prefix, n){ return String(prefix || '') + String(Number(n) || ''); }
+function updateNumExample(){
+  let el = document.getElementById('numEx');
+  if(!el) return;
+  let g = id => (document.getElementById(id) ? document.getElementById(id).value : '');
+  el.innerHTML = 'Agla Simple bill: <b>' + esc(numPreview(g('numSP').trim(), g('numSN'))) + '</b> &nbsp;|&nbsp; Agla Tax bill: <b>' + esc(numPreview(g('numTP').trim(), g('numTN'))) + '</b>';
+}
+function closeNumbering(){
+  let m = document.getElementById('numModal');
+  if(m && m.remove) m.remove();
+}
+function openNumbering(id){
+  let u = DATA.all_users.find(x => String(x.id) === String(id));
+  if(!u) return;
+  NUM_EDIT_ID = id;
+  closeNumbering();
+  let v = (x, d) => (x === undefined || x === null) ? d : x;
+  let m = document.createElement('div');
+  m.id = 'numModal';
+  m.className = 'fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4';
+  m.innerHTML =
+    '<div class="bg-white rounded-2xl shadow-2xl w-full max-w-md p-6">' +
+      '<h3 class="font-bold text-lg mb-1">Invoice Numbering</h3>' +
+      '<div class="text-xs text-slate-500 mb-4">' + esc(u.email) + '</div>' +
+      '<div class="grid grid-cols-2 gap-3 mb-3">' +
+        '<div><label class="text-[11px] font-bold text-slate-500">Simple: Prefix</label><input id="numSP" data-nocap class="input mt-1" maxlength="12" value="' + esc(v(u.inv_simple_prefix, 'INV-')) + '" oninput="updateNumExample()"></div>' +
+        '<div><label class="text-[11px] font-bold text-slate-500">Simple: Agla Number</label><input id="numSN" type="number" min="1" class="input mt-1" value="' + esc(v(u.inv_simple_next, 1001)) + '" oninput="updateNumExample()"></div>' +
+        '<div><label class="text-[11px] font-bold text-slate-500">Tax: Prefix</label><input id="numTP" data-nocap class="input mt-1" maxlength="12" value="' + esc(v(u.inv_tax_prefix, 'TAX-')) + '" oninput="updateNumExample()"></div>' +
+        '<div><label class="text-[11px] font-bold text-slate-500">Tax: Agla Number</label><input id="numTN" type="number" min="1" class="input mt-1" value="' + esc(v(u.inv_tax_next, 1001)) + '" oninput="updateNumExample()"></div>' +
+      '</div>' +
+      '<div id="numEx" class="text-xs bg-slate-50 border rounded-lg p-2 mb-3"></div>' +
+      '<div class="text-[11px] text-slate-500 mb-4">"Agla Number" wo number hai jo agla bill paye. Client ka aakhri invoice 5921 ho to 5922 likhein. Prefix khali bhi rakh sakte hain (sirf number). Agar koi number pehle se istemal ho chuka ho to system use khud chhor kar agla le leta hai.</div>' +
+      '<div class="flex gap-2"><button onclick="saveNumbering()" class="btn-green flex-1">Save</button><button onclick="closeNumbering()" class="border px-5 rounded-xl text-sm">Cancel</button></div>' +
+    '</div>';
+  document.body.appendChild(m);
+  updateNumExample();
+}
+async function saveNumbering(){
+  let g = id => document.getElementById(id).value;
+  let sp = g('numSP').trim(), tp = g('numTP').trim();
+  let sn = Number(g('numSN')), tn = Number(g('numTN'));
+  if(!Number.isInteger(sn) || sn < 1 || !Number.isInteger(tn) || tn < 1) return alert('Agla number 1 ya us se bada poora number hona chahiye.');
+  if(!/^[A-Za-z0-9\-_\/.]{0,12}$/.test(sp) || !/^[A-Za-z0-9\-_\/.]{0,12}$/.test(tp)) return alert('Prefix mein sirf english letters, numbers aur - _ / . allowed hain (12 tak).');
+  if(sp === tp) return alert('Simple aur Tax ka prefix alag alag hona chahiye.');
+  let { error } = await supa.from('profiles').update({ inv_simple_prefix: sp, inv_simple_next: sn, inv_tax_prefix: tp, inv_tax_next: tn }).eq('id', NUM_EDIT_ID);
+  if(error){
+    if(/inv_simple|inv_tax/i.test(error.message)) alert('Pehle Supabase mein naya SQL (invoice_numbering.sql) chalayein.');
+    else alert('Save nahi hua: ' + error.message);
+    return;
+  }
+  closeNumbering();
+  alert('Invoice numbering save ho gayi.');
+  await loadAll();
+}
+
 // ==================== AUTO CAPITAL (pehla letter) ====================
 document.addEventListener('input', function(ev){
   let el = ev.target;
@@ -1771,6 +1828,7 @@ function renderView(){
               <button onclick="updateUserStatus('${u.id}', 'active')" class="px-3 py-1.5 bg-green-600 text-white rounded-lg text-xs font-bold hover:bg-green-700">Approve</button>
               <button onclick="updateUserStatus('${u.id}', 'pending')" class="px-3 py-1.5 bg-amber-500 text-white rounded-lg text-xs font-bold hover:bg-amber-600">Suspend</button>
               <button onclick="saveSubDate('${u.id}')" class="px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-bold hover:bg-blue-700">Save</button>
+              <button onclick="openNumbering('${u.id}')" class="px-3 py-1.5 bg-slate-700 text-white rounded-lg text-xs font-bold hover:bg-slate-800">🔢 Numbering</button>
             </td>
           </tr>
         `;
@@ -2774,17 +2832,22 @@ function calculateSaleTotals(){
 }
 
 async function getNextInvoiceNumber(billType) {
-  let prefix = (billType === 'tax') ? 'TAX-' : 'INV-';
+  let type = (billType === 'tax') ? 'tax' : 'simple';
+  let prefix = (type === 'tax') ? 'TAX-' : 'INV-';
+  let missing = /does not exist|schema cache|could not find/i;
   try {
-    let { data } = await supa.from('bills').select('invoice_no').ilike('invoice_no', prefix + '%').order('created_at', { ascending: false }).limit(1);
-    if (!data || data.length === 0) return prefix + '1001';
-    let lastNum = parseInt(data[0].invoice_no.replace(prefix, '')) || 1000;
-    return prefix + (lastNum + 1);
+    let { data, error } = await supa.rpc('qnh_next_invoice_no', { p_type: type });
+    if(!error && data) return String(data);
+    if(error && !missing.test(error.message)) throw new Error(error.message);
   } catch(e) {
-    return prefix + (Math.floor(Math.random() * 9000) + 1000);
+    if(!missing.test(e.message || '')) throw e;
   }
+  // SQL (invoice_numbering.sql) abhi nahi chali: purana tareeqa
+  let { data: last } = await supa.from('bills').select('invoice_no').ilike('invoice_no', prefix + '%').order('created_at', { ascending: false }).limit(1);
+  if(!last || last.length === 0) return prefix + '1001';
+  let lastNum = parseInt(last[0].invoice_no.replace(prefix, '')) || 1000;
+  return prefix + (lastNum + 1);
 }
-
 function editBill(id){
   let b = DATA.bills.find(x => String(x.id) === String(id));
   if(!b) return alert('Bill nahi mila!');
@@ -2830,7 +2893,13 @@ async function saveFinalBill(){
 
 async function saveFinalBillInner(salesmanId, totals){
   let oldBill = EDIT_BILL_ID ? DATA.bills.find(b => String(b.id) === String(EDIT_BILL_ID)) : null;
-  let invNo = oldBill ? oldBill.invoice_no : await getNextInvoiceNumber(totals.billType);
+  let invNo;
+  try {
+    invNo = oldBill ? oldBill.invoice_no : await getNextInvoiceNumber(totals.billType);
+  } catch(e) {
+    alert('Invoice number nahi ban saka: ' + e.message);
+    return;
+  }
   let uid = await getUserId();
   // Staff ka bill pehle Orders window mein jata hai. Owner chahe to checkbox se order bana sakta hai.
   let asOrder = !!LOGGED_IN_STAFF || SALE_AS_ORDER === true;
