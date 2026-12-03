@@ -33,7 +33,7 @@ const supa = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: { persistSession: false }
 });
 
-let DATA={customers:[],items:[],bills:[],companies:[],ledgers:[],cust_ledgers:[],banks:[],purchases:[],salesmen:[],all_users:[], audit_logs:[], staff:[], staff_roles:[], invoice_formats:[]};
+let DATA={customers:[],items:[],bills:[],companies:[],ledgers:[],cust_ledgers:[],banks:[],purchases:[],salesmen:[],all_users:[], audit_logs:[], staff:[], staff_roles:[], invoice_formats:[], bill_returns:[]};
 let CUR_CUSTOMER=null, CUR_COMPANY=null, SALE_ITEMS=[], PURCHASE_ITEMS=[], EDIT_ITEM_ID=null, EDIT_COMP_ID=null, EDIT_CUST_ID=null, EDIT_BILL_ID=null, EDIT_BANK_ID=null, EDIT_SALESMAN_ID=null, EDIT_STAFF_ID=null;
 let HIST_FILTERS = { inv: '', date: '', cust: '', type: '', booker: '' };
 let CUST_SEARCH = '', ITEM_SEARCH = '', COMP_SEARCH = '', SALESMAN_SEARCH = '', ACCOUNTS_SEARCH = '', STAFF_SEARCH = '', LAST_FOCUSED_HIST_ID = 'histInv';
@@ -56,6 +56,7 @@ let USER_TABS=[
   {id:'purchase',label:'New Purchase',icon:'🛒'},
   {id:'orders',label:'Orders (Pending)',icon:'⏳'},
   {id:'history',label:'Sales History',icon:'📜'},
+  {id:'returns',label:'Returns',icon:'↩️'},
   {id:'cust',label:'Customers',icon:'👥'},
   {id:'staff_mgmt',label:'Staff Management',icon:'🧑‍💻'},
   {id:'reports',label:'Reports',icon:'📈'},
@@ -74,6 +75,7 @@ const PERM_TABS = [
   {id:'purchase',label:'New Purchase',icon:'🛒'},
   {id:'orders',label:'Orders (Pending)',icon:'⏳'},
   {id:'history',label:'Sales History',icon:'📜'},
+  {id:'returns',label:'Returns',icon:'↩️'},
   {id:'cust',label:'Customers',icon:'👥'},
   {id:'reports',label:'Reports',icon:'📈'},
   {id:'banks',label:'Banks & Accounts',icon:'🏦'},
@@ -345,30 +347,38 @@ function pdfItemReport(){
     ['TOTAL', '', d.totalCtn, '', d.totalPcs, d.rows.reduce((t, r) => t + r.sch, 0), Math.round(d.totalAmt).toLocaleString()], [1, 2, 3, 4, 5, 6]);
 }
 
+function repReturns(){
+  return activeReturns().filter(r => {
+    let d = localDateStr(r.created_at);
+    return (!REP.from || d >= REP.from) && (!REP.to || d <= REP.to);
+  });
+}
 function getCustomerSaleData(){
   let map = {};
+  let get = cid => { let k = String(cid || 'none'); if(!map[k]) map[k] = { id: cid, count: 0, amt: 0, pcs: 0, ret: 0 }; return map[k]; };
   repBills().forEach(b => {
-    let k = String(b.customer_id || 'none');
-    if(!map[k]) map[k] = { id: b.customer_id, count: 0, amt: 0, pcs: 0 };
-    map[k].count++;
-    map[k].amt += Number(b.total_amount || 0);
-    parseBillItems(b).forEach(i => map[k].pcs += Number(i.qty || 0));
+    let m = get(b.customer_id);
+    m.count++;
+    m.amt += Number(b.total_amount || 0);
+    parseBillItems(b).forEach(i => m.pcs += Number(i.qty || 0));
   });
-  let tInv = 0, tAmt = 0, tPcs = 0;
-  let rows = Object.values(map).sort((a, b) => b.amt - a.amt).map(r => {
+  repReturns().forEach(r => { get(r.customer_id).ret += Number(r.total_amount || 0); });
+  let tInv = 0, tAmt = 0, tPcs = 0, tRet = 0;
+  let rows = Object.values(map).sort((a, b) => (b.amt - b.ret) - (a.amt - a.ret)).map(r => {
     let c = DATA.customers.find(x => String(x.id) === String(r.id));
-    tInv += r.count; tAmt += r.amt; tPcs += r.pcs;
-    return { name: c ? c.name : 'Walk-in / Unknown', area: c ? (c.area || '') : '', count: r.count, pcs: r.pcs, amt: r.amt };
+    tInv += r.count; tAmt += r.amt; tPcs += r.pcs; tRet += r.ret;
+    return { name: c ? c.name : 'Walk-in / Unknown', area: c ? (c.area || '') : '', count: r.count, pcs: r.pcs, amt: r.amt, ret: r.ret, net: r.amt - r.ret };
   });
-  return { rows: rows, tInv: tInv, tAmt: tAmt, tPcs: tPcs };
+  return { rows: rows, tInv: tInv, tAmt: tAmt, tPcs: tPcs, tRet: tRet, tNet: tAmt - tRet };
 }
 function pdfCustomerSale(){
   let d = getCustomerSaleData();
   if(!d.rows.length) return alert('Is period mein koi sale nahi.');
+  let m = n => Math.round(n).toLocaleString();
   openPdf('Customer-wise Sale Report', 'Total ' + d.rows.length + ' customer(s)' + periodText(),
-    ['Customer', 'Area', 'Invoices', 'Total Pcs', 'Total Sale (Rs)'],
-    d.rows.map(r => [r.name, r.area, r.count, r.pcs, Math.round(r.amt).toLocaleString()]),
-    ['TOTAL', '', d.tInv, d.tPcs, Math.round(d.tAmt).toLocaleString()], [2, 3, 4]);
+    ['Customer', 'Area', 'Invoices', 'Total Pcs', 'Gross Sale', 'Returns', 'Net Sale (Rs)'],
+    d.rows.map(r => [r.name, r.area, r.count, r.pcs, m(r.amt), r.ret ? m(r.ret) : '-', m(r.net)]),
+    ['TOTAL', '', d.tInv, d.tPcs, m(d.tAmt), m(d.tRet), m(d.tNet)], [2, 3, 4, 5, 6]);
 }
 function pdfBankReport(){
   let rows = DATA.banks.map(b => {
@@ -382,10 +392,13 @@ function pdfBankReport(){
 }
 function pdfSummaryReport(){
   let totalSale = finBills().reduce((s, b) => s + Number(b.total_amount || 0), 0);
+  let totalRet = activeReturns().reduce((s, r) => s + Number(r.total_amount || 0), 0);
   let totalCustBal = DATA.customers.reduce((sum, c) => sum + getCustBal(c.id), 0);
   let totalVendorBal = DATA.companies.reduce((sum, c) => sum + getBal(c.id), 0);
   openPdf('System Summary Report', 'Poore system ka khulasa', ['Detail', 'Value'], [
-    ['Total Sales Generated', 'Rs ' + Math.round(totalSale).toLocaleString()],
+    ['Gross Sales', 'Rs ' + Math.round(totalSale).toLocaleString()],
+    ['Sales Returns', 'Rs ' + Math.round(totalRet).toLocaleString()],
+    ['Net Sales', 'Rs ' + Math.round(totalSale - totalRet).toLocaleString()],
     ['Total Customer Receivables', 'Rs ' + Math.round(totalCustBal).toLocaleString()],
     ['Total Vendor Balances', 'Rs ' + Math.round(totalVendorBal).toLocaleString()],
     ['Total Customers Registered', DATA.customers.length],
@@ -563,7 +576,7 @@ async function importExcel(kind, input){
 // ==================== REAL-TIME UPDATE ====================
 let RT_CHANNEL = null, RT_TIMER = null, RT_POLL = null;
 const RT_DIRTY = new Set();
-const RT_MAP = { bills:'bills', customers:'customers', items:'items', companies:'companies', vendor_ledgers:'ledgers', customer_ledger:'cust_ledgers', banks:'banks', purchases:'purchases', purchase_items:'purchases', staff:'staff', staff_roles:'staff_roles', profiles:'all_users', audit_logs:'audit_logs' };
+const RT_MAP = { bills:'bills', customers:'customers', items:'items', companies:'companies', vendor_ledgers:'ledgers', customer_ledger:'cust_ledgers', banks:'banks', purchases:'purchases', purchase_items:'purchases', staff:'staff', staff_roles:'staff_roles', bill_returns:'bill_returns', profiles:'all_users', audit_logs:'audit_logs' };
 
 function stopRealtime(){
   if(RT_CHANNEL){ try { supa.removeChannel(RT_CHANNEL); } catch(_) {} RT_CHANNEL = null; }
@@ -578,7 +591,7 @@ function onLiveChange(table){
 }
 function ensureRealtime(){
   if(RT_CHANNEL || !APP_READY_UID) return;
-  let tables = CURRENT_USER_ROLE === 'super_admin' ? ['profiles', 'staff', 'audit_logs'] : ['bills', 'customers', 'items', 'companies', 'customer_ledger', 'vendor_ledgers', 'banks', 'purchases', 'purchase_items', 'staff', 'staff_roles'];
+  let tables = CURRENT_USER_ROLE === 'super_admin' ? ['profiles', 'staff', 'audit_logs'] : ['bills', 'customers', 'items', 'companies', 'customer_ledger', 'vendor_ledgers', 'banks', 'purchases', 'purchase_items', 'staff', 'staff_roles', 'bill_returns'];
   let ch = supa.channel('qnh-live-' + APP_READY_UID);
   tables.forEach(t => ch.on('postgres_changes', { event: '*', schema: 'public', table: t }, () => onLiveChange(t)));
   ch.subscribe(status => {
@@ -1200,7 +1213,7 @@ function updateNumExample(){
   let el = document.getElementById('numEx');
   if(!el) return;
   let g = id => (document.getElementById(id) ? document.getElementById(id).value : '');
-  el.innerHTML = 'Agla Simple bill: <b>' + esc(numPreview(g('numSP').trim(), g('numSN'))) + '</b> &nbsp;|&nbsp; Agla Tax bill: <b>' + esc(numPreview(g('numTP').trim(), g('numTN'))) + '</b>';
+  el.innerHTML = 'Agla Simple bill: <b>' + esc(numPreview(g('numSP').trim(), g('numSN'))) + '</b> &nbsp;|&nbsp; Agla Tax bill: <b>' + esc(numPreview(g('numTP').trim(), g('numTN'))) + '</b> &nbsp;|&nbsp; Agla Return: <b>' + esc(numPreview(g('numRP').trim(), g('numRN'))) + '</b>';
 }
 function closeNumbering(){
   let m = document.getElementById('numModal');
@@ -1224,6 +1237,8 @@ function openNumbering(id){
         '<div><label class="text-[11px] font-bold text-slate-500">Simple: Agla Number</label><input id="numSN" type="number" min="1" class="input mt-1" value="' + esc(v(u.inv_simple_next, 1001)) + '" oninput="updateNumExample()"></div>' +
         '<div><label class="text-[11px] font-bold text-slate-500">Tax: Prefix</label><input id="numTP" data-nocap class="input mt-1" maxlength="12" value="' + esc(v(u.inv_tax_prefix, 'TAX-')) + '" oninput="updateNumExample()"></div>' +
         '<div><label class="text-[11px] font-bold text-slate-500">Tax: Agla Number</label><input id="numTN" type="number" min="1" class="input mt-1" value="' + esc(v(u.inv_tax_next, 1001)) + '" oninput="updateNumExample()"></div>' +
+        '<div><label class="text-[11px] font-bold text-slate-500">Return: Prefix</label><input id="numRP" data-nocap class="input mt-1" maxlength="12" value="' + esc(v(u.ret_prefix, 'RET-')) + '" oninput="updateNumExample()"></div>' +
+        '<div><label class="text-[11px] font-bold text-slate-500">Return: Agla Number</label><input id="numRN" type="number" min="1" class="input mt-1" value="' + esc(v(u.ret_next, 1001)) + '" oninput="updateNumExample()"></div>' +
       '</div>' +
       '<div id="numEx" class="text-xs bg-slate-50 border rounded-lg p-2 mb-3"></div>' +
       '<div class="text-[11px] text-slate-500 mb-4">"Agla Number" wo number hai jo agla bill paye. Client ka aakhri invoice 5921 ho to 5922 likhein. Prefix khali bhi rakh sakte hain (sirf number). Agar koi number pehle se istemal ho chuka ho to system use khud chhor kar agla le leta hai.</div>' +
@@ -1236,18 +1251,332 @@ async function saveNumbering(){
   let g = id => document.getElementById(id).value;
   let sp = g('numSP').trim(), tp = g('numTP').trim();
   let sn = Number(g('numSN')), tn = Number(g('numTN'));
+  let rp = g('numRP').trim(), rn = Number(g('numRN'));
+  if(!Number.isInteger(rn) || rn < 1) return alert('Return ka agla number 1 ya us se bada poora number hona chahiye.');
+  if(!/^[A-Za-z0-9\-_\/.]{0,12}$/.test(rp)) return alert('Return prefix mein sirf english letters, numbers aur - _ / . allowed hain (12 tak).');
+  if(rp === sp || rp === tp) return alert('Return ka prefix Simple aur Tax se alag hona chahiye.');
   if(!Number.isInteger(sn) || sn < 1 || !Number.isInteger(tn) || tn < 1) return alert('Agla number 1 ya us se bada poora number hona chahiye.');
   if(!/^[A-Za-z0-9\-_\/.]{0,12}$/.test(sp) || !/^[A-Za-z0-9\-_\/.]{0,12}$/.test(tp)) return alert('Prefix mein sirf english letters, numbers aur - _ / . allowed hain (12 tak).');
   if(sp === tp) return alert('Simple aur Tax ka prefix alag alag hona chahiye.');
-  let { error } = await supa.from('profiles').update({ inv_simple_prefix: sp, inv_simple_next: sn, inv_tax_prefix: tp, inv_tax_next: tn }).eq('id', NUM_EDIT_ID);
+  let { error } = await supa.from('profiles').update({ inv_simple_prefix: sp, inv_simple_next: sn, inv_tax_prefix: tp, inv_tax_next: tn, ret_prefix: rp, ret_next: rn }).eq('id', NUM_EDIT_ID);
   if(error){
-    if(/inv_simple|inv_tax/i.test(error.message)) alert('Pehle Supabase mein naya SQL (invoice_numbering.sql) chalayein.');
+    if(/inv_simple|inv_tax|ret_prefix|ret_next/i.test(error.message)) alert('Pehle Supabase mein naya SQL (invoice_numbering.sql aur returns.sql) chalayein.');
     else alert('Save nahi hua: ' + error.message);
     return;
   }
   closeNumbering();
   alert('Invoice numbering save ho gayi.');
   await loadAll();
+}
+
+// ==================== RETURNS ====================
+let RET = { invNo: '', billId: null, removed: {}, qty: {}, sch: {}, restock: true, notes: '' };
+let RET_SEARCH = '';
+let SAVING_RET = false;
+
+function activeReturns(){ return DATA.bill_returns.filter(r => r.status !== 'cancelled'); }
+function returnItems(r){
+  let it = r.items;
+  if(typeof it === 'string'){ try { it = JSON.parse(it); } catch(e) { it = []; } }
+  return Array.isArray(it) ? it : [];
+}
+function billReturns(billId, includeCancelled){
+  return DATA.bill_returns.filter(r => String(r.bill_id) === String(billId) && (includeCancelled || r.status !== 'cancelled'));
+}
+function hasActiveReturn(billId){ return billReturns(billId, false).length > 0; }
+function returnedSoFar(billId){
+  let m = {};
+  billReturns(billId, false).forEach(r => returnItems(r).forEach(i => {
+    let k = i.li;
+    if(!m[k]) m[k] = { qty: 0, sch: 0 };
+    m[k].qty += Number(i.qty || 0);
+    m[k].sch += Number(i.sch || 0);
+  }));
+  return m;
+}
+// Invoice ki har line ka hisab: kitna becha, kitna pehle wapas aa chuka, kitna baqi hai
+function retRemaining(b){
+  let done = returnedSoFar(b.id);
+  return parseBillItems(b).map((i, li) => {
+    let d = done[li] || { qty: 0, sch: 0 };
+    return { li: li, id: i.id, name: i.name, price: Number(i.price || 0), disc: Number(i.disc || 0), ctn_pcs: Number(i.ctn_pcs || 0),
+      soldQty: Number(i.qty || 0), soldSch: Number(i.sch || 0), doneQty: d.qty, doneSch: d.sch,
+      remQty: Math.max(0, Number(i.qty || 0) - d.qty), remSch: Math.max(0, Number(i.sch || 0) - d.sch) };
+  });
+}
+function returnableBills(){
+  return finBills().filter(b => retRemaining(b).some(l => l.remQty > 0 || l.remSch > 0));
+}
+function retCalc(){
+  let b = DATA.bills.find(x => String(x.id) === String(RET.billId));
+  if(!b) return null;
+  let lines = retRemaining(b).filter(l => !RET.removed[l.li] && (l.remQty > 0 || l.remSch > 0));
+  let out = [], retNet = 0;
+  lines.forEach(l => {
+    let q = RET.qty[l.li] !== undefined ? Number(RET.qty[l.li]) : l.remQty;
+    let sc = RET.sch[l.li] !== undefined ? Number(RET.sch[l.li]) : l.remSch;
+    q = Math.max(0, Math.min(l.remQty, isNaN(q) ? 0 : q));
+    sc = Math.max(0, Math.min(l.remSch, isNaN(sc) ? 0 : sc));
+    let net = l.price * q * (1 - l.disc / 100);
+    retNet += net;
+    out.push({ li: l.li, id: l.id, name: l.name, qty: q, sch: sc, price: l.price, disc: l.disc, amount: net, remQty: l.remQty, remSch: l.remSch });
+  });
+  let items = parseBillItems(b);
+  let sub = Number(b.sub_total || 0) > 0 ? Number(b.sub_total) : items.reduce((s, i) => s + lineNet(i), 0);
+  let invDisc = Number(b.discount || 0), total = Number(b.total_amount || 0);
+  let share = sub > 0 ? retNet / sub : 0;           // invoice ka kitna hissa wapas aa raha hai
+  let discShare = invDisc * share;
+  let taxShare = (total - (sub - invDisc)) * share; // tax bhi usi hisab se wapas
+  return { bill: b, lines: out, gross: retNet, discShare: discShare, taxShare: taxShare, total: retNet - discShare + taxShare };
+}
+
+async function getNextReturnNumber(){
+  let { data, error } = await supa.rpc('qnh_next_return_no');
+  if(error) throw new Error(/does not exist|schema cache|could not find/i.test(error.message) ? 'Pehle Supabase mein naya SQL (returns.sql) chalayein.' : error.message);
+  return String(data);
+}
+async function adjustStock(lines, sign){
+  let delta = {};
+  lines.forEach(l => { if(l.id) delta[l.id] = (delta[l.id] || 0) + Number(l.qty || 0) + Number(l.sch || 0); });
+  for(let id in delta){
+    if(!delta[id]) continue;
+    let { data: cur } = await supa.from('items').select('current_stock').eq('id', id).single();
+    if(!cur) continue;
+    await supa.from('items').update({ current_stock: Number(cur.current_stock || 0) + sign * delta[id] }).eq('id', id);
+  }
+}
+
+// ---------- Returns window ----------
+function retPick(val){
+  val = String(val || '').trim().toLowerCase();
+  if(!val){ RET = { invNo: '', billId: null, removed: {}, qty: {}, sch: {}, restock: true, notes: '' }; renderView(); return; }
+  let b = returnableBills().find(x => String(x.invoice_no || '').toLowerCase() === val);
+  if(!b){ alert('Ye invoice nahi mili, ya is par return ke liye kuch baqi nahi. List mein se chunein.'); return; }
+  RET = { invNo: b.invoice_no, billId: b.id, removed: {}, qty: {}, sch: {}, restock: true, notes: '' };
+  renderView();
+}
+function retSet(li, field, val){
+  let b = DATA.bills.find(x => String(x.id) === String(RET.billId));
+  if(!b) return;
+  let l = retRemaining(b).find(x => x.li === li);
+  if(!l) return;
+  let n = Number(val);
+  if(isNaN(n) || n < 0) n = 0;
+  let max = field === 'qty' ? l.remQty : l.remSch;
+  if(n > max){ n = max; let el = document.getElementById((field === 'qty' ? 'rq_' : 'rs_') + li); if(el) el.value = max; }
+  RET[field][li] = n;
+  retRefreshTotals();
+}
+function retRemove(li){ RET.removed[li] = true; renderView(); }
+function retRestoreAll(){ RET.removed = {}; RET.qty = {}; RET.sch = {}; renderView(); }
+function retRefreshTotals(){
+  let c = retCalc();
+  if(!c) return;
+  let set = (id, t) => { let e = document.getElementById(id); if(e) e.innerText = t; };
+  let m = n => Math.round(n).toLocaleString();
+  c.lines.forEach(l => set('rv_' + l.li, 'Rs ' + m(l.amount)));
+  set('retGross', 'Rs ' + m(c.gross));
+  set('retDisc', '- Rs ' + m(c.discShare));
+  set('retTax', 'Rs ' + m(c.taxShare));
+  set('retTotal', 'Rs ' + m(c.total));
+}
+
+function renderReturnsView(v){
+  let isOwner = !LOGGED_IN_STAFF;
+  let bills = returnableBills();
+  let dl = bills.map(b => {
+    let c = DATA.customers.find(x => String(x.id) === String(b.customer_id));
+    return '<option value="' + esc(b.invoice_no) + '">' + esc((c ? c.name : '-') + (c && c.area ? ' — ' + c.area : '') + ' | Rs ' + Math.round(Number(b.total_amount || 0)).toLocaleString() + ' | ' + billDateStr(b)) + '</option>';
+  }).join('');
+  let picker = '<div class="card p-5 mb-6"><h3 class="font-bold mb-3">Naya Return</h3>' +
+    '<label class="text-[11px] font-bold text-slate-500">Invoice Number (likh kar dhoondein ya list se chunein)</label>' +
+    '<input id="retInv" list="retInvList" data-nocap class="input mt-1 mb-1" placeholder="Jaise INV-5922 ya customer ka naam..." value="' + esc(RET.invNo) + '" onchange="retPick(this.value)">' +
+    '<datalist id="retInvList">' + dl + '</datalist>' +
+    '<div class="text-[11px] text-slate-400">Sirf finalized invoices dikhti hain jin par kuch return baqi ho.</div>';
+
+  let body = '';
+  let c = RET.billId ? retCalc() : null;
+  if(c){
+    let b = c.bill;
+    let cust = DATA.customers.find(x => String(x.id) === String(b.customer_id));
+    let sal = findSalesman(b.salesman_id);
+    let allLines = retRemaining(b).filter(l => l.remQty > 0 || l.remSch > 0);
+    let shown = allLines.filter(l => !RET.removed[l.li]);
+    let removedCount = allLines.length - shown.length;
+    let rows = shown.map(l => {
+      let q = RET.qty[l.li] !== undefined ? RET.qty[l.li] : l.remQty, s = RET.sch[l.li] !== undefined ? RET.sch[l.li] : l.remSch;
+      let calcLine = c.lines.find(x => x.li === l.li);
+      let per = l.ctn_pcs > 1 ? '<div class="text-[10px] text-slate-400">1 Ctn = ' + l.ctn_pcs + ' Pcs</div>' : '';
+      return '<tr class="border-b"><td class="p-3 font-semibold">' + esc(l.name) + per + '</td>' +
+        '<td class="p-3 text-center text-xs">' + l.soldQty + (l.soldSch ? ' <span class="text-slate-400">+ ' + l.soldSch + ' SCH</span>' : '') + '</td>' +
+        '<td class="p-3 text-center text-xs">' + (l.doneQty || l.doneSch ? l.doneQty + (l.doneSch ? ' + ' + l.doneSch + ' SCH' : '') : '-') + '</td>' +
+        '<td class="p-3"><input id="rq_' + l.li + '" type="number" min="0" max="' + l.remQty + '" step="1" class="input !py-1.5 w-24 text-center" value="' + q + '" oninput="retSet(' + l.li + ', \'qty\', this.value)"><div class="text-[10px] text-slate-400 text-center">baqi: ' + l.remQty + '</div></td>' +
+        '<td class="p-3"><input id="rs_' + l.li + '" type="number" min="0" max="' + l.remSch + '" step="1" class="input !py-1.5 w-20 text-center" value="' + s + '" oninput="retSet(' + l.li + ', \'sch\', this.value)"' + (l.remSch ? '' : ' disabled') + '><div class="text-[10px] text-slate-400 text-center">baqi: ' + l.remSch + '</div></td>' +
+        '<td class="p-3 text-center text-xs">' + l.price + (l.disc ? '<div class="text-[10px] text-slate-400">Disc ' + l.disc + '%</div>' : '') + '</td>' +
+        '<td id="rv_' + l.li + '" class="p-3 font-bold text-right">Rs ' + Math.round(calcLine ? calcLine.amount : 0).toLocaleString() + '</td>' +
+        '<td class="p-3 text-center"><button onclick="retRemove(' + l.li + ')" class="px-2 py-1 bg-red-500 text-white rounded-lg text-xs" title="Ye item return nahi hua">✕</button></td></tr>';
+    }).join('') || '<tr><td colspan="8" class="p-6 text-center text-slate-400">Koi item nahi bacha. "Sab wapas lagayein" dabayein.</td></tr>';
+    body = '<div class="mt-4 p-3 bg-slate-50 border rounded-xl text-xs flex flex-wrap gap-x-6 gap-y-1"><span><b>Customer:</b> ' + esc(cust ? cust.name : '-') + (cust && cust.area ? ' — ' + esc(cust.area) : '') + '</span><span><b>Invoice:</b> ' + esc(b.invoice_no) + '</span><span><b>Date:</b> ' + billDateStr(b) + '</span><span><b>Booker:</b> ' + esc(sal ? sal.name : '-') + '</span><span><b>Invoice Total:</b> Rs ' + Math.round(Number(b.total_amount || 0)).toLocaleString() + '</span></div>' +
+      '<div class="text-[11px] text-slate-500 mt-3 mb-1">Jo item wapas nahi aaya us ke saamne <b>✕</b> dabayein. Jo bache wohi return hain. Qty kam karni ho to number badal dein.</div>' +
+      '<div class="overflow-auto border rounded-xl"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Item</th><th class="p-3">Becha (Qty)</th><th class="p-3">Pehle Return</th><th class="p-3">Return Qty</th><th class="p-3">Return SCH</th><th class="p-3">Rate</th><th class="p-3 text-right">Value</th><th class="p-3"></th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+      (removedCount ? '<button onclick="retRestoreAll()" class="mt-2 text-xs text-blue-600 font-semibold">↺ Sab items wapas lagayein (' + removedCount + ' hata di gayi hain)</button>' : '') +
+      '<div class="grid md:grid-cols-2 gap-4 mt-4"><div>' +
+        '<label class="flex items-center gap-2 text-sm bg-white border rounded-lg p-2 cursor-pointer"><input type="checkbox" ' + (RET.restock ? 'checked ' : '') + 'onchange="RET.restock=this.checked"> Maal wapas stock mein lagayein</label>' +
+        '<input class="input mt-3" placeholder="Wajah / Notes (optional)" value="' + esc(RET.notes) + '" oninput="RET.notes=this.value">' +
+      '</div><div class="bg-slate-50 border rounded-xl p-4 text-sm space-y-1.5">' +
+        '<div class="flex justify-between text-slate-600"><span>Items ki qeemat (disc ke baad)</span><b id="retGross">Rs ' + Math.round(c.gross).toLocaleString() + '</b></div>' +
+        '<div class="flex justify-between text-slate-600"><span>Invoice discount ka hissa</span><b id="retDisc">- Rs ' + Math.round(c.discShare).toLocaleString() + '</b></div>' +
+        '<div class="flex justify-between text-slate-600"><span>Tax ka hissa</span><b id="retTax">Rs ' + Math.round(c.taxShare).toLocaleString() + '</b></div>' +
+        '<div class="flex justify-between border-t pt-2 text-base"><span class="font-bold">Return ki Total Value</span><b id="retTotal" class="text-red-600">Rs ' + Math.round(c.total).toLocaleString() + '</b></div>' +
+      '</div></div>' +
+      '<div class="flex gap-2 mt-4"><button onclick="saveReturn()" class="btn-green flex-1">✅ Return Save Karein</button><button onclick="retPick(\'\')" class="border px-5 rounded-xl text-sm">Cancel</button></div>';
+  }
+  picker += body + '</div>';
+
+  // ---- Returns ki history
+  let q = RET_SEARCH.toLowerCase();
+  let hist = DATA.bill_returns.filter(r => {
+    if(!q) return true;
+    let c2 = DATA.customers.find(x => String(x.id) === String(r.customer_id));
+    return (r.return_no || '').toLowerCase().includes(q) || (r.invoice_no || '').toLowerCase().includes(q) || ((c2 && c2.name) || '').toLowerCase().includes(q);
+  }).map(r => {
+    let c2 = DATA.customers.find(x => String(x.id) === String(r.customer_id));
+    let cancelled = r.status === 'cancelled';
+    return '<tr class="border-b ' + (cancelled ? 'opacity-50' : '') + '"><td class="p-3 font-mono text-xs">' + esc(r.return_no) + '</td><td class="p-3 text-xs">' + billDateStr(r) + '<div class="text-[10px] text-slate-400">🕒 ' + billTime(r) + '</div></td><td class="p-3 font-mono text-xs">' + esc(r.invoice_no) + '</td><td class="p-3 font-semibold">' + esc(c2 ? c2.name : '-') + '</td><td class="p-3 font-bold text-red-600">Rs ' + Math.round(Number(r.total_amount || 0)).toLocaleString() + '</td><td class="p-3 text-xs">' + (cancelled ? '<span class="px-2 py-0.5 rounded bg-slate-200 text-slate-600 font-bold">CANCELLED</span>' : '<span class="px-2 py-0.5 rounded bg-green-100 text-green-700 font-bold">Active</span>') + '</td>' +
+      '<td class="p-3"><div class="flex gap-1 justify-center"><button onclick="printReturn(\'' + r.id + '\')" class="px-2 py-1 bg-green-600 text-white rounded-lg text-xs">🖨️</button>' + (isOwner && !cancelled ? '<button onclick="cancelReturn(\'' + r.id + '\')" class="px-2 py-1 bg-red-500 text-white rounded-lg text-xs">Cancel</button>' : '') + '</div></td></tr>';
+  }).join('') || '<tr><td colspan="7" class="p-8 text-center text-slate-400">Abhi koi return nahi hua</td></tr>';
+  let histCard = '<div class="card p-4 mb-4"><input id="retSearch" class="input" placeholder="Search Return (Return No, Invoice, Customer)..." value="' + esc(RET_SEARCH) + '" oninput="RET_SEARCH=this.value; renderView();"></div>' +
+    '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Return No</th><th class="p-3 text-left">Date & Time</th><th class="p-3 text-left">Invoice</th><th class="p-3 text-left">Customer</th><th class="p-3 text-left">Value</th><th class="p-3 text-left">Status</th><th class="p-3 text-center">Action</th></tr></thead><tbody>' + hist + '</tbody></table></div>';
+  v.innerHTML = picker + '<h3 class="font-bold mb-3">Returns ki History</h3>' + histCard;
+}
+
+async function saveReturn(){
+  if(SAVING_RET) return;
+  let c = retCalc();
+  if(!c) return alert('Pehle invoice chunein!');
+  let lines = c.lines.filter(l => l.qty > 0 || l.sch > 0);
+  if(!lines.length) return alert('Kam az kam ek item ki return quantity likhein!');
+  if(lines.some(l => !Number.isInteger(l.qty) || !Number.isInteger(l.sch))) return alert('Quantity poore pieces mein likhein (decimal nahi).');
+  // gross wapas lines se dobara (sirf jo asal mein wapas ho rahi hain)
+  let retNet = lines.reduce((s, l) => s + l.amount, 0);
+  let b = c.bill, items = parseBillItems(b);
+  let sub = Number(b.sub_total || 0) > 0 ? Number(b.sub_total) : items.reduce((s, i) => s + lineNet(i), 0);
+  let invDisc = Number(b.discount || 0), total = Number(b.total_amount || 0);
+  let share = sub > 0 ? retNet / sub : 0;
+  let discShare = invDisc * share, taxShare = (total - (sub - invDisc)) * share, retTotal = retNet - discShare + taxShare;
+  SAVING_RET = true;
+  try {
+    let uid = await getUserId();
+    let retNo;
+    try { retNo = await getNextReturnNumber(); } catch(e) { alert('Return number nahi ban saka: ' + e.message); return; }
+    let who = LOGGED_IN_STAFF ? LOGGED_IN_STAFF.name : 'Owner';
+    let payload = {
+      user_id: uid, return_no: retNo, bill_id: b.id, invoice_no: b.invoice_no, customer_id: b.customer_id,
+      items: lines.map(l => ({ li: l.li, id: l.id, name: l.name, qty: l.qty, sch: l.sch, price: l.price, disc: l.disc, amount: round2(l.amount) })),
+      gross_amount: round2(retNet), discount_share: round2(discShare), tax_share: round2(taxShare), total_amount: round2(retTotal),
+      restock: !!RET.restock, notes: (RET.notes || '').trim(), status: 'active', created_by: who
+    };
+    let { data: ins, error } = await supa.from('bill_returns').insert([payload]).select('id');
+    if(error){
+      if(/bill_returns|does not exist|schema cache/i.test(error.message)) alert('Pehle Supabase mein naya SQL (returns.sql) chalayein.');
+      else alert('Return save nahi hua: ' + error.message);
+      return;
+    }
+    if(RET.restock) await adjustStock(lines, 1);
+    await supa.from('customer_ledger').insert([{ user_id: uid, customer_id: b.customer_id, date: new Date().toISOString().split('T')[0], type: 'return', bill_no: retNo, description: 'Sale Return against ' + b.invoice_no, debit: 0, credit: round2(retTotal) }]);
+    let newId = ins && ins[0] ? ins[0].id : null;
+    RET = { invNo: '', billId: null, removed: {}, qty: {}, sch: {}, restock: true, notes: '' };
+    await loadAll();
+    if(confirm('Return ' + retNo + ' save ho gaya (Rs ' + Math.round(retTotal).toLocaleString() + ').\nReturn voucher print karein?') && newId) printReturn(newId);
+  } finally { SAVING_RET = false; }
+}
+async function cancelReturn(id){
+  if(LOGGED_IN_STAFF) return alert('Sirf owner return cancel kar sakta hai.');
+  let r = DATA.bill_returns.find(x => String(x.id) === String(id));
+  if(!r || r.status === 'cancelled') return;
+  if(!confirm('Return ' + r.return_no + ' cancel karein?\n' + (r.restock ? 'Maal stock se wapas kam hoga, aur ' : '') + 'customer ke hisab ki entry hat jayegi.')) return;
+  let { data: upd, error } = await supa.from('bill_returns').update({ status: 'cancelled', cancelled_at: new Date().toISOString() }).eq('id', id).eq('status', 'active').select('id');
+  if(error){ alert('Error: ' + error.message); return; }
+  if(!upd || !upd.length) return;
+  if(r.restock) await adjustStock(returnItems(r), -1);
+  let uid = await getUserId();
+  await supa.from('customer_ledger').delete().eq('user_id', uid).eq('bill_no', r.return_no).eq('type', 'return');
+  await loadAll();
+}
+
+// ---------- Return voucher ----------
+function buildReturnDoc(r, cfg, cust, doPrint){
+  let items = returnItems(r);
+  let fs = Number(cfg.fontSize) || 12;
+  let thermal = cfg.layout === 'thermal' || cfg.paper === 'thermal80';
+  let size = thermal ? '80mm auto' : ((cfg.paper === 'A5' && items.length <= (Number(cfg.a5MaxItems) || 10)) ? 'A5' : 'A4');
+  let css = '@page{size:' + size + ';margin:' + (thermal ? '3mm' : (size === 'A5' ? '8mm' : '12mm')) + '}' +
+    'body{font-family:Arial,Helvetica,sans-serif;color:#222;margin:0;padding:6px;font-size:' + fs + 'px}table{width:100%;border-collapse:collapse;font-size:' + fs + 'px}' +
+    '.rh td{vertical-align:top;padding:0}.rname{font-size:' + (fs + 12) + 'px;font-weight:bold;letter-spacing:.4px;line-height:1.1}.rsub{font-size:' + (fs - 1) + 'px;color:#444;margin-top:3px;line-height:1.5}' +
+    '.rbox{width:100%;border:1px solid #c9c9c9}.rbox td{padding:5px 9px}.rbt{text-align:center;font-weight:bold;letter-spacing:3px;border-bottom:1px solid #c9c9c9;font-size:' + (fs - 1) + 'px}.rbl{font-size:' + (fs - 3) + 'px;font-weight:bold;color:#555;letter-spacing:.4px;border-top:1px solid #e0e0e0}.rbv{text-align:right;font-weight:bold;font-size:' + (fs + 2) + 'px;border-top:1px solid #e0e0e0}' +
+    '.rrule{border-top:1.5px solid #a8a8a8;margin:10px 0 8px}.rm td{border:1px solid #c9c9c9;padding:5px 9px}.rm td.l{font-size:' + (fs - 3) + 'px;font-weight:bold;color:#555;letter-spacing:.4px;width:17%;white-space:nowrap}.rm td.v{font-weight:600;width:33%}' +
+    '.rt{margin-top:10px}.rt th,.rt td{border:1px solid #c9c9c9;padding:4px 6px;font-size:' + (fs - 1) + 'px}.rt th{text-align:center;font-weight:bold;white-space:nowrap}.rt td.c{text-align:center}.rt td.r{text-align:right}.rt td.b{font-weight:bold}' +
+    '.rtot{width:280px;margin:10px 0 0 auto}.rtot div{display:flex;justify-content:space-between;padding:3px 0}.rtot .g{font-weight:bold;font-size:' + (fs + 3) + 'px;border-top:1.5px solid #888;margin-top:4px;padding-top:6px}' +
+    '.rnote{margin-top:10px;font-size:' + (fs - 2) + 'px;color:#555}.rsign{display:flex;justify-content:space-between;margin-top:44px}.rsign div{border-top:1px solid #777;padding-top:4px;min-width:140px;text-align:center;font-size:' + (fs - 2) + 'px}' +
+    '.rwm{position:fixed;top:38%;left:12%;font-size:80px;font-weight:bold;color:rgba(200,0,0,.14);transform:rotate(-20deg)}';
+  let contact = [cfg.address, cfg.ntn ? 'NTN: ' + cfg.ntn : '', cfg.strn ? 'STRN: ' + cfg.strn : '', cfg.phone ? 'Cell: ' + cfg.phone : ''].filter(Boolean).map(esc).join(' | ');
+  let logo = cfg.logo ? '<img src="' + esc(cfg.logo) + '" alt="" style="display:block;max-height:56px;max-width:160px;object-fit:contain;margin-bottom:5px">' : '';
+  let cl = (t, val) => '<td class="l">' + t + '</td><td class="v">' + val + '</td>';
+  let rows = items.map((i, idx) => '<tr><td class="c">' + (idx + 1) + '</td><td class="b">' + esc(i.name) + '</td><td class="c b">' + Number(i.qty || 0) + '</td><td class="c">' + Number(i.sch || 0) + '</td><td class="c">' + (Math.round(Number(i.price || 0) * 100) / 100) + '</td><td class="c">' + (Math.round(Number(i.disc || 0) * 100) / 100) + '</td><td class="r">' + Number(i.amount || 0).toFixed(2) + '</td></tr>').join('');
+  let page = '<div>' + (r.status === 'cancelled' ? '<div class="rwm">CANCELLED</div>' : '') +
+    '<table class="rh"><tr><td>' + logo + '<div class="rname">' + esc(cfg.company) + '</div>' + (cfg.tagline ? '<div class="rsub">' + esc(cfg.tagline) + '</div>' : '') + '<div class="rsub">' + contact + '</div></td>' +
+    '<td style="width:36%"><table class="rbox"><tr><td colspan="2" class="rbt">SALE RETURN</td></tr><tr><td class="rbl">RETURN NO.</td><td class="rbv">' + esc(r.return_no) + '</td></tr><tr><td class="rbl">DATE</td><td class="rbv">' + esc(fmtBillDate(r, cfg.dateFormat)) + '</td></tr></table></td></tr></table><div class="rrule"></div>' +
+    '<table class="rm"><tr>' + cl('SHOP NAME', esc(cust ? cust.name : '-')) + cl('AREA', esc(cust && cust.area ? cust.area : '')) + '</tr><tr>' + cl('ORIGINAL INVOICE', esc(r.invoice_no)) + cl('CONTACT NO.', esc(cust && cust.phone ? cust.phone : '')) + '</tr>' + (r.notes ? '<tr>' + cl('REASON', esc(r.notes)).replace('<td class="v">', '<td class="v" colspan="3">') + '</tr>' : '') + '</table>' +
+    '<table class="rt"><thead><tr><th style="width:5%">S No.</th><th>Description</th><th style="width:9%">Qty</th><th style="width:8%">SCH</th><th style="width:10%">N Price</th><th style="width:9%">DISC%</th><th style="width:15%">AMOUNT</th></tr></thead><tbody>' + rows + '</tbody></table>' +
+    '<div class="rtot"><div><span>Items ki qeemat</span><span>Rs ' + Number(r.gross_amount || 0).toFixed(2) + '</span></div>' +
+      (Number(r.discount_share || 0) > 0.005 ? '<div><span>Less: Discount ka hissa</span><span>- Rs ' + Number(r.discount_share).toFixed(2) + '</span></div>' : '') +
+      (Number(r.tax_share || 0) > 0.005 ? '<div><span>Add: Tax ka hissa</span><span>Rs ' + Number(r.tax_share).toFixed(2) + '</span></div>' : '') +
+      '<div class="g"><span>TOTAL RETURN VALUE</span><span>Rs ' + Number(r.total_amount || 0).toFixed(2) + '</span></div></div>' +
+    '<div class="rnote">Is return ki qeemat customer ke hisab mein credit kar di gayi hai.</div>' +
+    (thermal ? '' : '<div class="rsign"><div>Received By</div><div>Authorized Signature</div></div>') + '</div>';
+  return '<html><head><meta charset="utf-8"><title>' + esc(r.return_no) + '</title><style>' + css + '</style></head><body>' + page + (doPrint ? '<script>window.onload=function(){window.print();}<\/script>' : '') + '</body></html>';
+}
+function printReturn(id){
+  let r = DATA.bill_returns.find(x => String(x.id) === String(id));
+  if(!r) return alert('Return nahi mila!');
+  let cust = DATA.customers.find(x => String(x.id) === String(r.customer_id));
+  openInvoiceWindow(buildReturnDoc(r, INV_CFG, cust, true));
+}
+
+// ---------- History: 👁 View ----------
+function closeViewInvoice(){
+  let m = document.getElementById('viewInvModal');
+  if(m && m.remove) m.remove();
+}
+function goReturn(billId){
+  if(!canAccessTab('returns')) return alert('Aap ke role mein Returns ka access nahi hai.');
+  let b = DATA.bills.find(x => String(x.id) === String(billId));
+  if(!b || !retRemaining(b).some(l => l.remQty > 0 || l.remSch > 0)) return alert('Is invoice par return ke liye kuch baqi nahi.');
+  RET = { invNo: b.invoice_no, billId: b.id, removed: {}, qty: {}, sch: {}, restock: true, notes: '' };
+  closeViewInvoice();
+  openTab('returns');
+}
+function viewInvoice(id){
+  let b = DATA.bills.find(x => String(x.id) === String(id));
+  if(!b) return alert('Bill nahi mila!');
+  closeViewInvoice();
+  let cust = DATA.customers.find(x => String(x.id) === String(b.customer_id));
+  let doc = wrapInvoiceDoc(buildInvoicePage(b, INV_CFG, cust, findSalesman(b.salesman_id)), INV_CFG, false);
+  let canRet = isFinal(b) && canAccessTab('returns') && retRemaining(b).some(l => l.remQty > 0 || l.remSch > 0);
+  let retRows = billReturns(id, true).map(r => '<tr class="border-b ' + (r.status === 'cancelled' ? 'opacity-50' : '') + '"><td class="p-2 font-mono text-xs">' + esc(r.return_no) + '</td><td class="p-2 text-xs">' + billDateStr(r) + '</td><td class="p-2 font-bold text-red-600 text-xs">Rs ' + Math.round(Number(r.total_amount || 0)).toLocaleString() + '</td><td class="p-2 text-xs">' + (r.status === 'cancelled' ? 'Cancelled' : 'Active') + '</td></tr>').join('') || '<tr><td colspan="4" class="p-3 text-center text-slate-400 text-xs">Is invoice par koi return nahi hua</td></tr>';
+  let m = document.createElement('div');
+  m.id = 'viewInvModal';
+  m.className = 'fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3';
+  m.innerHTML = '<div class="bg-white rounded-2xl shadow-2xl w-full max-w-4xl max-h-[94vh] overflow-auto p-4">' +
+    '<div class="flex flex-wrap items-center gap-2 mb-3"><h3 class="font-bold text-lg flex-1">Invoice ' + esc(b.invoice_no) + (isFinal(b) ? '' : ' <span class="text-xs bg-amber-100 text-amber-700 px-2 py-0.5 rounded">Pending Order</span>') + '</h3>' +
+      '<button onclick="printInvoice(\'' + b.id + '\')" class="px-3 py-1.5 bg-green-600 text-white rounded-lg text-xs font-semibold">🖨️ Print</button>' +
+      (canRet ? '<button onclick="goReturn(\'' + b.id + '\')" class="px-3 py-1.5 bg-orange-500 text-white rounded-lg text-xs font-semibold">↩️ Return Banayein</button>' : '') +
+      '<button onclick="closeViewInvoice()" class="px-3 py-1.5 border rounded-lg text-xs">Band Karein</button></div>' +
+    '<iframe id="viewInvFrame" class="w-full border rounded-lg bg-white" style="height:60vh"></iframe>' +
+    '<h4 class="font-bold text-sm mt-4 mb-1">Is invoice par Returns</h4><table class="w-full"><tbody>' + retRows + '</tbody></table></div>';
+  document.body.appendChild(m);
+  let fr = document.getElementById('viewInvFrame');
+  if(fr) fr.srcdoc = doc;
 }
 
 // ==================== AUTO CAPITAL (pehla letter) ====================
@@ -1309,7 +1638,7 @@ async function seedDefaultRoles(){
   let all = PERM_TABS.map(p=>p.id);
   await supa.from('staff_roles').insert([
     { user_id: uid, name: 'Booker', permissions: ['sale','orders','history','cust'] },
-    { user_id: uid, name: 'Accountant', permissions: ['dash','purchase','history','cust','banks','reports','company'] },
+    { user_id: uid, name: 'Accountant', permissions: ['dash','purchase','history','returns','cust','banks','reports','company'] },
     { user_id: uid, name: 'Manager', permissions: all }
   ]);
   DATA.staff_roles = await safeLoad('staff_roles');
@@ -1636,6 +1965,7 @@ async function safeLoad(table){
     else if(table==='customers') res = await supa.from('customers').select('*').eq('user_id', userId).order('name');
     else if(table==='purchases') res = await supa.from('purchases').select('*, purchase_items(*)').eq('user_id', userId).order('created_at',{ascending:false});
     else if(table==='salesmen') res = await supa.from('salesmen').select('*').eq('user_id', userId).order('name');
+    else if(table==='bill_returns') res = await supa.from('bill_returns').select('*').eq('user_id', userId).order('created_at',{ascending:false}).limit(500);
     else if(table==='staff_roles') res = await supa.from('staff_roles').select('*').eq('user_id', userId).order('created_at',{ascending:true});
     else if(table==='staff'){
       if(CURRENT_USER_ROLE === 'super_admin') res = await supa.from('staff').select('id,user_id,name,role').order('name');
@@ -1665,6 +1995,7 @@ async function loadAll(){
   DATA.salesmen = await safeLoad('salesmen');
   DATA.staff = await safeLoad('staff');
   DATA.staff_roles = await safeLoad('staff_roles');
+  DATA.bill_returns = CURRENT_USER_ROLE === 'super_admin' ? [] : await safeLoad('bill_returns');
   if(!LOGGED_IN_STAFF && CURRENT_USER_ROLE !== 'super_admin' && DATA.staff_roles.length === 0) await seedDefaultRoles();
   DATA.all_users = CURRENT_USER_ROLE === 'super_admin' ? await safeLoad('profiles') : [];
   DATA.audit_logs = await safeLoad('audit_logs');
@@ -1898,9 +2229,11 @@ function renderView(){
 
   // ==================== NORMAL USER DISTRIBUTION VIEWS ====================
   if(curTab==='dash'){
-    let total=finBills().reduce((s,b)=>s+Number(b.total_amount||0),0);
+    let retTotal = activeReturns().reduce((s,r)=>s+Number(r.total_amount||0),0);
+    let total=finBills().reduce((s,b)=>s+Number(b.total_amount||0),0) - retTotal;
     let todayStr = localDateStr(new Date().toISOString());
-    let today=finBills().filter(b=>localDateStr(b.created_at)===todayStr).reduce((s,b)=>s+Number(b.total_amount||0),0);
+    let todayRet = activeReturns().filter(r=>localDateStr(r.created_at)===todayStr).reduce((s,r)=>s+Number(r.total_amount||0),0);
+    let today=finBills().filter(b=>localDateStr(b.created_at)===todayStr).reduce((s,b)=>s+Number(b.total_amount||0),0) - todayRet;
     let totalCustRecv = DATA.customers.reduce((sum, c) => sum + getCustBal(c.id), 0);
     let owingCount = DATA.customers.filter(c => getCustBal(c.id) > 0).length;
     let pendCount = pendBills().length;
@@ -1926,7 +2259,7 @@ function renderView(){
     }).join('') || 'No vendors';
 
     v.innerHTML='<div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">'+
-      '<div class="card p-5 border-l-4 border-green-500"><div class="text-[11px] text-slate-500 uppercase">Total Sale</div><div class="text-2xl font-bold">Rs '+total.toLocaleString()+'</div></div>'+
+      '<div class="card p-5 border-l-4 border-green-500"><div class="text-[11px] text-slate-500 uppercase">Total Sale (Net)</div><div class="text-2xl font-bold">Rs '+total.toLocaleString()+'</div>'+(retTotal ? '<div class="text-[11px] mt-1 text-orange-600 font-semibold">↩ Returns: Rs '+Math.round(retTotal).toLocaleString()+'</div>' : '')+'</div>'+
       '<div class="card p-5 border-l-4 border-blue-500"><div class="text-[11px] text-slate-500">Today Sale</div><div class="text-2xl font-bold">Rs '+today.toLocaleString()+'</div>'+(pendCount ? '<div class="text-[11px] mt-1 text-amber-600 font-semibold">⏳ '+pendCount+' order pending</div>' : '')+'</div>'+
       '<div class="card p-5 border-l-4 border-amber-500"><div class="text-[11px] text-slate-500 uppercase">Total Customer Balance</div><div class="text-2xl font-bold text-red-600">Rs '+totalCustRecv.toLocaleString()+'</div><div class="text-[11px] text-slate-600 mt-1">👥 <b>'+owingCount+'</b> customers par baqi (kul '+DATA.customers.length+')</div></div>'+
       '<div class="card p-5 border-l-4 border-purple-500"><div class="text-[11px]">Vendors / Banks</div><div class="text-2xl font-bold">'+DATA.companies.length+' / '+DATA.banks.length+'</div></div>'+
@@ -2209,6 +2542,7 @@ function renderView(){
     return;
   }
 
+  if(curTab==='returns'){ renderReturnsView(v); return; }
   if(curTab==='orders'){ renderOrdersView(v); return; }
 
   if(curTab==='history'){
@@ -2233,7 +2567,7 @@ function renderView(){
       let bType = b.bill_type === 'tax' ? '<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-purple-100 text-purple-700">TAX</span>' : '<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-700">SIMPLE</span>';
       return '<tr class="border-b hover:bg-slate-50">'+
         '<td class="p-3 text-center"><input type="checkbox" class="inv-checkbox" value="'+b.id+'"></td>'+
-        '<td class="p-3 font-mono text-xs">'+b.invoice_no+'</td>'+
+        '<td class="p-3 font-mono text-xs">'+esc(b.invoice_no)+(hasActiveReturn(b.id) ? ' <span class="ml-1 text-[10px] font-sans bg-orange-100 text-orange-700 px-1.5 py-0.5 rounded">↩ Returned</span>' : '')+'</td>'+
         '<td class="p-3 text-xs">'+billDateStr(b)+'</td>'+
         '<td class="p-3 text-xs font-semibold text-indigo-700">'+esc(sName)+'</td>'+
         '<td class="p-3 font-semibold">'+cName+'<div class="text-[10px] text-slate-400">🕒 '+billTime(b)+'</div></td>'+
@@ -2241,6 +2575,7 @@ function renderView(){
         '<td class="p-3">'+bType+'</td>'+
         '<td class="p-3 font-bold">Rs '+Number(b.total_amount||0).toLocaleString()+'</td>'+
         '<td class="p-3 text-center flex gap-1 justify-center">'+
+          '<button onclick="viewInvoice(\''+b.id+'\')" class="px-2 py-1 bg-slate-700 hover:bg-slate-800 text-white font-semibold rounded-lg text-xs shadow-sm">👁 View</button>'+
           '<button onclick="printInvoice(\''+b.id+'\')" class="px-2 py-1 bg-green-600 hover:bg-green-700 text-white font-semibold rounded-lg text-xs shadow-sm">🖨️ Print</button>'+
           '<button onclick="editBill(\''+b.id+'\')" class="px-2 py-1 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg text-xs shadow-sm">✏️ Edit</button>'+
         '</td>'+
@@ -2851,6 +3186,7 @@ async function getNextInvoiceNumber(billType) {
 function editBill(id){
   let b = DATA.bills.find(x => String(x.id) === String(id));
   if(!b) return alert('Bill nahi mila!');
+  if(hasActiveReturn(id)) return alert('Is invoice par return ban chuka hai, is liye edit nahi ho sakti. Pehle Returns mein wo return cancel karein.');
   EDIT_BILL_ID = id;
   SELECTED_SALESMAN_ID = b.salesman_id || '';
   SALE_DISC = { type: b.discount_type || 'amount', val: Number(b.discount_value || 0) || '' };
