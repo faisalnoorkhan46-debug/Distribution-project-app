@@ -33,11 +33,12 @@ const supa = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: { persistSession: false }
 });
 
-let DATA={customers:[],items:[],bills:[],companies:[],ledgers:[],cust_ledgers:[],banks:[],purchases:[],salesmen:[],all_users:[], audit_logs:[], staff:[], staff_roles:[], invoice_formats:[], bill_returns:[]};
+let DATA={customers:[],items:[],bills:[],companies:[],ledgers:[],cust_ledgers:[],banks:[],purchases:[],salesmen:[],all_users:[], audit_logs:[], staff:[], staff_roles:[], invoice_formats:[], bill_returns:[], routes:[]};
 let CUR_CUSTOMER=null, CUR_COMPANY=null, SALE_ITEMS=[], PURCHASE_ITEMS=[], EDIT_ITEM_ID=null, EDIT_COMP_ID=null, EDIT_CUST_ID=null, EDIT_BILL_ID=null, EDIT_BANK_ID=null, EDIT_SALESMAN_ID=null, EDIT_STAFF_ID=null;
 let HIST_FILTERS = { inv: '', date: '', cust: '', type: '', booker: '' };
 let CUST_SEARCH = '', ITEM_SEARCH = '', COMP_SEARCH = '', SALESMAN_SEARCH = '', ACCOUNTS_SEARCH = '', STAFF_SEARCH = '', LAST_FOCUSED_HIST_ID = 'histInv';
 let SELECTED_SALESMAN_ID = '';
+let CUST_ROUTE_FILTER = '', EDIT_ROUTE_ID = null;
 let CURRENT_USER_ROLE = 'user';
 let LOGGED_IN_STAFF = null;
 
@@ -58,6 +59,7 @@ let USER_TABS=[
   {id:'history',label:'Sales History',icon:'📜'},
   {id:'returns',label:'Returns',icon:'↩️'},
   {id:'cust',label:'Customers',icon:'👥'},
+  {id:'routes',label:'Routes',icon:'🗺️'},
   {id:'staff_mgmt',label:'Staff Management',icon:'🧑‍💻'},
   {id:'reports',label:'Reports',icon:'📈'},
   {id:'banks',label:'Banks & Accounts',icon:'🏦'},
@@ -448,7 +450,7 @@ function downloadTemplate(kind){
   if(!window.XLSX) return alert('Excel library load nahi hui. Internet check kar ke page refresh karein.');
   let samples = {
     items: [['Item Name', 'Company', 'Vendor', 'Purchase Cost', 'Sale Price', 'Stock (Pcs)', 'Ctn Size'], ['Biscuit 50g', 'Peek Freans', 'ABC Traders', 8, 10, 240, 24]],
-    customers: [['Name', 'Phone', 'Area', 'Registered (Yes/No)', 'Bill Type (Simple/Tax)', 'Opening Balance'], ['Ali Store', '0300-1234567', 'Gulshan', 'No', 'Simple', 5000]],
+    customers: [['Name', 'Phone', 'Area', 'Registered (Yes/No)', 'Bill Type (Simple/Tax)', 'Opening Balance', 'Route'], ['Ali Store', '0300-1234567', 'Gulshan', 'No', 'Simple', 5000, 'Route 1']],
     vendors: [['Vendor Name', 'Phone', 'Address', 'Opening Balance'], ['ABC Traders', '0321-1234567', 'Rawalpindi', 0]]
   };
   let wb = XLSX.utils.book_new();
@@ -528,12 +530,30 @@ async function importExcel(kind, input){
         list.push({
           name: name, phone: phone, area: String(pickVal(r, ['area', 'city', 'location'])).trim(),
           reg: isYes(pickVal(r, ['registeredyesno', 'registered', 'isregistered'])), tax: bt === 'tax',
-          open: toNum(pickVal(r, ['openingbalance', 'opening', 'balance', 'udhaar']))
+          open: toNum(pickVal(r, ['openingbalance', 'opening', 'balance', 'udhaar'])),
+          route: String(pickVal(r, ['route', 'routename'])).trim()
         });
       });
       if(!list.length) return alert('Koi naya customer nahi mila. (Pehle se maujood: ' + dup + ', naam khali: ' + bad + ')');
       if(!confirm(list.length + ' naye customers add honge.\nPehle se maujood (skip): ' + dup + '\nNaam khali (skip): ' + bad + '\n\nUpload karein?')) return;
-      let payload = list.map(x => ({ user_id: uid, name: x.name, phone: x.phone, area: x.area, is_registered: x.reg, default_bill_type: x.tax ? 'tax' : 'simple', gst_rate: 18, add_tax_rate: 3, non_reg_tax_rate: 0.25 }));
+      let rmap = {};
+      DATA.routes.forEach(r => { rmap[String(r.name || '').trim().toLowerCase()] = r.id; });
+      if(!isBooker()){
+        let missing = [...new Set(list.map(x => x.route).filter(n => n && !rmap[n.toLowerCase()]))];
+        if(missing.length && !LOGGED_IN_STAFF && confirm(missing.length + ' naye route bhi banenge: ' + missing.join(', ') + '\n\nBana dein? (Cancel = in customers ka route khali rahega)')){
+          let rr = await supa.from('routes').insert(missing.map(n => ({ user_id: uid, name: n }))).select('id,name');
+          if(rr.error) return alert('Routes ban nahi sake: ' + rr.error.message);
+          (rr.data || []).forEach(r => { rmap[String(r.name).trim().toLowerCase()] = r.id; });
+        }
+      }
+      let defRoute = isBooker() ? (LOGGED_IN_STAFF.default_route_id || null) : null;
+      let payload = list.map(x => {
+        let rid = null;
+        if(isBooker()) rid = (bookerAllRoutes() && x.route && rmap[x.route.toLowerCase()]) || defRoute;
+        else if(x.route) rid = rmap[x.route.toLowerCase()] || null;
+        return { user_id: uid, name: x.name, phone: x.phone, area: x.area, is_registered: x.reg, default_bill_type: x.tax ? 'tax' : 'simple', gst_rate: 18, add_tax_rate: 3, non_reg_tax_rate: 0.25, route_id: rid };
+      });
+      if(isBooker() && payload.some(p => !p.route_id)) return alert('Aap ka route set nahi hai. Owner se Staff Management mein route set karwayein.');
       let r1 = await insertChunks('customers', payload, 'id');
       if(r1.error) return alert('Upload beech mein ruk gaya (' + r1.done.length + ' customers add hue): ' + r1.error.message);
       let today = new Date().toISOString().split('T')[0];
@@ -576,7 +596,7 @@ async function importExcel(kind, input){
 // ==================== REAL-TIME UPDATE ====================
 let RT_CHANNEL = null, RT_TIMER = null, RT_POLL = null;
 const RT_DIRTY = new Set();
-const RT_MAP = { bills:'bills', customers:'customers', items:'items', companies:'companies', vendor_ledgers:'ledgers', customer_ledger:'cust_ledgers', banks:'banks', purchases:'purchases', purchase_items:'purchases', staff:'staff', staff_roles:'staff_roles', bill_returns:'bill_returns', profiles:'all_users', audit_logs:'audit_logs' };
+const RT_MAP = { bills:'bills', customers:'customers', items:'items', companies:'companies', vendor_ledgers:'ledgers', customer_ledger:'cust_ledgers', banks:'banks', purchases:'purchases', purchase_items:'purchases', staff:'staff', staff_roles:'staff_roles', bill_returns:'bill_returns', routes:'routes', profiles:'all_users', audit_logs:'audit_logs' };
 
 function stopRealtime(){
   if(RT_CHANNEL){ try { supa.removeChannel(RT_CHANNEL); } catch(_) {} RT_CHANNEL = null; }
@@ -591,7 +611,7 @@ function onLiveChange(table){
 }
 function ensureRealtime(){
   if(RT_CHANNEL || !APP_READY_UID) return;
-  let tables = CURRENT_USER_ROLE === 'super_admin' ? ['profiles', 'staff', 'audit_logs'] : ['bills', 'customers', 'items', 'companies', 'customer_ledger', 'vendor_ledgers', 'banks', 'purchases', 'purchase_items', 'staff', 'staff_roles', 'bill_returns'];
+  let tables = CURRENT_USER_ROLE === 'super_admin' ? ['profiles', 'staff', 'audit_logs'] : ['bills', 'customers', 'items', 'companies', 'customer_ledger', 'vendor_ledgers', 'banks', 'purchases', 'purchase_items', 'staff', 'staff_roles', 'bill_returns', 'routes'];
   let ch = supa.channel('qnh-live-' + APP_READY_UID);
   tables.forEach(t => ch.on('postgres_changes', { event: '*', schema: 'public', table: t }, () => onLiveChange(t)));
   ch.subscribe(status => {
@@ -1616,9 +1636,85 @@ function staffAllowedIds(){
   let r = findRoleForStaff(LOGGED_IN_STAFF);
   return (r && Array.isArray(r.permissions)) ? r.permissions : [];
 }
+// ==================== ROUTES ====================
+function isBooker(){
+  if(!LOGGED_IN_STAFF) return false;
+  let r = findRoleForStaff(LOGGED_IN_STAFF);
+  return !!r && String(r.name || '').trim().toLowerCase() === 'booker';
+}
+function bookerAllRoutes(){ return !!(LOGGED_IN_STAFF && LOGGED_IN_STAFF.all_routes_access); }
+function routeName(id){
+  let r = DATA.routes.find(x => String(x.id) === String(id));
+  return r ? r.name : '';
+}
+function routeOpts(selId, emptyLabel, list){
+  let src = list || DATA.routes;
+  return (emptyLabel ? '<option value="">' + emptyLabel + '</option>' : '') +
+    src.map(r => '<option value="' + r.id + '"' + (String(r.id) === String(selId || '') ? ' selected' : '') + '>' + esc(r.name) + '</option>').join('');
+}
+function custFormRouteHtml(){
+  if(isBooker()){
+    let def = LOGGED_IN_STAFF.default_route_id || '';
+    let list = DATA.routes.filter(r => bookerAllRoutes() || String(r.id) === String(def));
+    let opts = list.length ? routeOpts(def, '', list) : '<option value="">Route set nahi (owner se kahein)</option>';
+    return '<select id="cRoute" class="input" title="Route"' + (bookerAllRoutes() ? '' : ' disabled') + '>' + opts + '</select>';
+  }
+  return '<select id="cRoute" class="input" title="Route">' + routeOpts('', '— Route nahi —') + '</select>';
+}
+function custRouteCell(c){
+  if(isBooker()) return '<td class="p-3 text-xs">' + esc(routeName(c.route_id) || '-') + '</td>';
+  return '<td class="p-3"><select class="input !py-1 !text-xs" onchange="setCustRoute(\'' + c.id + '\', this.value)">' + routeOpts(c.route_id, '—') + '</select></td>';
+}
+function custRouteFilterHtml(){
+  let none = DATA.customers.filter(c => !c.route_id).length;
+  return '<select class="input !w-auto" onchange="CUST_ROUTE_FILTER=this.value; renderView();">' +
+    '<option value="">Saare routes</option><option value="none"' + (CUST_ROUTE_FILTER === 'none' ? ' selected' : '') + '>Route ke baghair (' + none + ')</option>' +
+    routeOpts(CUST_ROUTE_FILTER, '') + '</select>';
+}
+function staffRouteCell(st){
+  let r = findRoleForStaff(st);
+  if(!r || String(r.name || '').trim().toLowerCase() !== 'booker') return '<td class="p-3 text-xs text-slate-400">Sab customers</td>';
+  return '<td class="p-3"><select class="input !py-1 !text-xs mb-1" onchange="setStaffRoute(\'' + st.id + '\', this.value)">' + routeOpts(st.default_route_id, '— Route chunein —') + '</select>' +
+    '<label class="flex items-center gap-1 text-[11px] cursor-pointer"><input type="checkbox" ' + (st.all_routes_access ? 'checked ' : '') + 'onchange="setStaffAllRoutes(\'' + st.id + '\', this.checked)"> Saare routes ka access</label></td>';
+}
+async function setCustRoute(id, rid){
+  let { data, error } = await supa.from('customers').update({ route_id: rid || null }).eq('id', id).select('id');
+  if(error) return alert('Route save nahi hua: ' + error.message);
+  if(!data || !data.length) return alert('Route save nahi hua (ijazat nahi).');
+  let c = DATA.customers.find(x => String(x.id) === String(id));
+  if(c) c.route_id = rid || null;
+}
+async function updateStaffRoute(id, patch){
+  let { data, error } = await supa.from('staff').update(patch).eq('id', id).select('id');
+  if(error) return alert('Save nahi hua: ' + error.message);
+  if(!data || !data.length) return alert('Save nahi hua (sirf owner badal sakta hai).');
+  let st = DATA.staff.find(x => String(x.id) === String(id));
+  if(st) Object.assign(st, patch);
+}
+function setStaffRoute(id, rid){ updateStaffRoute(id, { default_route_id: rid || null }); }
+function setStaffAllRoutes(id, on){ updateStaffRoute(id, { all_routes_access: !!on }); }
+async function saveRoute(){
+  let n = (document.getElementById('routeName').value || '').trim();
+  if(!n) return alert('Route ka naam likhein');
+  if(DATA.routes.some(r => String(r.id) !== String(EDIT_ROUTE_ID) && String(r.name || '').trim().toLowerCase() === n.toLowerCase())) return alert('Ye route pehle se maujood hai');
+  let uid = await getUserId();
+  let res = EDIT_ROUTE_ID ? await supa.from('routes').update({ name: n }).eq('id', EDIT_ROUTE_ID) : await supa.from('routes').insert([{ user_id: uid, name: n }]);
+  if(res.error) return alert(/duplicate|unique/i.test(res.error.message) ? 'Ye route pehle se maujood hai' : res.error.message);
+  EDIT_ROUTE_ID = null;
+  loadAll();
+}
+function editRoute(id){ EDIT_ROUTE_ID = id; renderView(); window.scrollTo({ top: 0, behavior: 'smooth' }); }
+function cancelRoute(){ EDIT_ROUTE_ID = null; renderView(); }
+async function delRoute(id){
+  if(!confirm('Route delete karein?')) return;
+  let { error } = await supa.from('routes').delete().eq('id', id);
+  if(error) return alert(/foreign|violates|customers/i.test(error.message) ? 'Is route mein customers hain. Pehle unka route badlein, phir delete karein.' : error.message);
+  loadAll();
+}
+
 function canAccessTab(id){
   if(!LOGGED_IN_STAFF) return true;
-  if(id === 'staff_mgmt') return false;
+  if(id === 'staff_mgmt' || id === 'routes') return false;
   let map = { cust_ledger:'cust', ledger:'company' };
   let allowed = staffAllowedIds() || [];
   return allowed.includes(map[id] || id);
@@ -1626,7 +1722,7 @@ function canAccessTab(id){
 function refreshStaffTabs(){
   if(!LOGGED_IN_STAFF) return;
   let allowed = staffAllowedIds() || [];
-  TABS = USER_TABS.filter(t => t.id !== 'staff_mgmt' && allowed.includes(t.id));
+  TABS = USER_TABS.filter(t => t.id !== 'staff_mgmt' && t.id !== 'routes' && allowed.includes(t.id));
   if(!canAccessTab(curTab)) curTab = TABS.length ? TABS[0].id : 'none';
   renderSide();
   let titleEl = document.getElementById('pageTitle');
@@ -1790,7 +1886,7 @@ async function checkUserPermissions(user){
   AUTH_UID = user.id;
 
   // Kya ye staff member hai? (staff ka asli Supabase login hota hai)
-  let { data: staffRow } = await supa.from('staff').select('id,user_id,name,email,role,role_id,auth_user_id').eq('auth_user_id', user.id).maybeSingle();
+  let { data: staffRow } = await supa.from('staff').select('*').eq('auth_user_id', user.id).maybeSingle();
   if(staffRow){
     LOGGED_IN_STAFF = staffRow;
     CURRENT_USER_ROLE = 'staff';
@@ -1966,10 +2062,11 @@ async function safeLoad(table){
     else if(table==='purchases') res = await supa.from('purchases').select('*, purchase_items(*)').eq('user_id', userId).order('created_at',{ascending:false});
     else if(table==='salesmen') res = await supa.from('salesmen').select('*').eq('user_id', userId).order('name');
     else if(table==='bill_returns') res = await supa.from('bill_returns').select('*').eq('user_id', userId).order('created_at',{ascending:false}).limit(500);
+    else if(table==='routes') res = await supa.from('routes').select('*').eq('user_id', userId).order('name');
     else if(table==='staff_roles') res = await supa.from('staff_roles').select('*').eq('user_id', userId).order('created_at',{ascending:true});
     else if(table==='staff'){
       if(CURRENT_USER_ROLE === 'super_admin') res = await supa.from('staff').select('id,user_id,name,role').order('name');
-      else if(LOGGED_IN_STAFF) res = await supa.from('staff').select('id,user_id,name,role,role_id').eq('user_id', userId).order('name');
+      else if(LOGGED_IN_STAFF) res = await supa.from('staff').select('id,user_id,name,role,role_id,default_route_id,all_routes_access').eq('user_id', userId).order('name');
       else res = await supa.from('staff').select('*').eq('user_id', userId).order('name');
     }
     else if(table==='profiles') res = await supa.from('profiles').select('*').order('email');
@@ -1994,6 +2091,11 @@ async function loadAll(){
   DATA.purchases = await safeLoad('purchases');
   DATA.salesmen = await safeLoad('salesmen');
   DATA.staff = await safeLoad('staff');
+  DATA.routes = await safeLoad('routes');
+  if(LOGGED_IN_STAFF){
+    let me = DATA.staff.find(x => String(x.id) === String(LOGGED_IN_STAFF.id));
+    if(me){ LOGGED_IN_STAFF.default_route_id = me.default_route_id; LOGGED_IN_STAFF.all_routes_access = me.all_routes_access; }
+  }
   DATA.staff_roles = await safeLoad('staff_roles');
   DATA.bill_returns = CURRENT_USER_ROLE === 'super_admin' ? [] : await safeLoad('bill_returns');
   if(!LOGGED_IN_STAFF && CURRENT_USER_ROLE !== 'super_admin' && DATA.staff_roles.length === 0) await seedDefaultRoles();
@@ -2292,6 +2394,22 @@ function renderView(){
     return;
   }
 
+  // ==================== ROUTES TAB (owner) ====================
+  if(curTab==='routes'){
+    let rrows = DATA.routes.map(r => {
+      let n = DATA.customers.filter(c => String(c.route_id) === String(r.id)).length;
+      let bk = DATA.staff.filter(x => String(x.default_route_id) === String(r.id)).map(x => esc(x.name)).join(', ') || '-';
+      return '<tr class="border-b"><td class="p-3 font-semibold">'+esc(r.name)+'</td><td class="p-3 text-center">'+n+'</td><td class="p-3 text-xs">'+bk+'</td><td class="p-3 flex gap-1"><button onclick="editRoute(\''+r.id+'\')" class="px-2 py-1 bg-blue-600 text-white rounded text-xs">✏️</button><button onclick="delRoute(\''+r.id+'\')" class="px-2 py-1 bg-red-500 text-white rounded text-xs">X</button></td></tr>';
+    }).join('') || '<tr><td colspan=4 class="p-8 text-center text-slate-400">Abhi koi route nahi bana</td></tr>';
+    let noRoute = DATA.customers.filter(c => !c.route_id).length;
+    v.innerHTML='<div class="card p-5 mb-6"><h3 class="font-bold mb-3">'+(EDIT_ROUTE_ID ? 'Edit Route' : 'Add Route')+'</h3>'+
+      '<div class="flex gap-2"><input id="routeName" class="input flex-1" placeholder="Route ka naam * (e.g. Gulshan Route)" value="'+esc(EDIT_ROUTE_ID ? routeName(EDIT_ROUTE_ID) : '')+'">'+
+      '<button onclick="saveRoute()" class="btn-green !w-auto px-6">'+(EDIT_ROUTE_ID ? 'Update' : 'Save Route')+'</button>'+(EDIT_ROUTE_ID ? '<button onclick="cancelRoute()" class="border px-5 rounded-xl">Cancel</button>' : '')+'</div>'+
+      '<div class="text-[11px] text-slate-500 mt-3">Customer ka route Customers tab mein chunein. Booker ka route aur \"Saare routes ka access\" Staff Management mein hai. Route ke baghair customers: <b>'+noRoute+'</b></div></div>'+
+      '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Route</th><th class="p-3">Customers</th><th class="p-3 text-left">Booker (default route)</th><th class="p-3 text-left">Action</th></tr></thead><tbody>'+rrows+'</tbody></table></div>';
+    return;
+  }
+
   // ==================== STAFF MANAGEMENT TAB ====================
   if(curTab==='staff_mgmt'){
     let roleOpts = '<option value="">Select Role *</option>' + DATA.staff_roles.map(r =>
@@ -2306,8 +2424,8 @@ function renderView(){
       let badge = r
         ? '<span class="px-2.5 py-1 rounded text-xs font-bold bg-blue-100 text-blue-700">'+esc(r.name)+'</span>'
         : '<span class="px-2.5 py-1 rounded text-xs font-bold bg-red-100 text-red-700">'+esc(st.role||'-')+' (role nahi mila)</span>';
-      return '<tr class="border-b"><td class="p-3 font-semibold">'+esc(st.name)+'<div class="text-xs text-slate-400">Login: '+esc(st.email)+'</div></td><td class="p-3">'+badge+'</td><td class="p-3 text-xs">'+(st.auth_user_id ? '<span class="text-green-700 font-semibold">✔ Login active</span>' : '<span class="text-amber-600 font-semibold">⚠ Login nahi bana: Edit kar ke password daalein</span>')+'</td><td class="p-3 flex gap-1"><button onclick="editStaff(\''+st.id+'\')" class="px-2.5 py-1 bg-blue-600 text-white rounded text-xs">✏️ Edit</button><button onclick="delStaff(\''+st.id+'\')" class="px-2 py-1 bg-red-500 text-white rounded text-xs">X Delete</button></td></tr>';
-    }).join('') || '<tr><td colspan=4 class="p-8 text-center text-slate-400">Abhi koi staff add nahi hua</td></tr>';
+      return '<tr class="border-b"><td class="p-3 font-semibold">'+esc(st.name)+'<div class="text-xs text-slate-400">Login: '+esc(st.email)+'</div></td><td class="p-3">'+badge+'</td>'+staffRouteCell(st)+'<td class="p-3 text-xs">'+(st.auth_user_id ? '<span class="text-green-700 font-semibold">✔ Login active</span>' : '<span class="text-amber-600 font-semibold">⚠ Login nahi bana: Edit kar ke password daalein</span>')+'</td><td class="p-3 flex gap-1"><button onclick="editStaff(\''+st.id+'\')" class="px-2.5 py-1 bg-blue-600 text-white rounded text-xs">✏️ Edit</button><button onclick="delStaff(\''+st.id+'\')" class="px-2 py-1 bg-red-500 text-white rounded text-xs">X Delete</button></td></tr>';
+    }).join('') || '<tr><td colspan=5 class="p-8 text-center text-slate-400">Abhi koi staff add nahi hua</td></tr>';
 
     let permBoxes = PERM_TABS.map(p =>
       '<label class="flex items-center gap-2 text-sm p-2 border rounded-lg bg-white cursor-pointer"><input type="checkbox" '+(ROLE_FORM.perms.includes(p.id)?'checked ':'')+'onchange="toggleRolePerm(\''+p.id+'\', this.checked)"> <span>'+p.icon+' '+p.label+'</span></label>'
@@ -2332,7 +2450,7 @@ function renderView(){
       '<div class="flex gap-2 mt-2"><button onclick="saveStaffMember()" class="btn-green flex-1">'+(EDIT_STAFF_ID ? 'Update Staff' : 'Save Staff Member')+'</button>'+(EDIT_STAFF_ID ? '<button onclick="cancelStaff()" class="border px-5 rounded-xl">Cancel</button>' : '')+'</div>'+
     '</div>'+
     '<div class="card p-5 mb-6"><input id="staffSearchInput" class="input" placeholder="🔍 Search Staff by Name, Email, or Role..." value="'+esc(STAFF_SEARCH)+'" oninput="STAFF_SEARCH=this.value; renderView();"></div>'+
-    '<div class="card p-0 overflow-auto mb-8"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Staff Name & Login</th><th class="p-3 text-left">Role</th><th class="p-3 text-left">Login Status</th><th class="p-3 text-left">Action</th></tr></thead><tbody>'+staffRows+'</tbody></table></div>'+
+    '<div class="card p-0 overflow-auto mb-8"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Staff Name & Login</th><th class="p-3 text-left">Role</th><th class="p-3 text-left">Route Access</th><th class="p-3 text-left">Login Status</th><th class="p-3 text-left">Action</th></tr></thead><tbody>'+staffRows+'</tbody></table></div>'+
 
     '<div class="card p-5 mb-6"><h3 class="font-bold mb-1">Roles & Permissions — '+(EDIT_ROLE_ID ? 'Edit Role' : 'New Role')+'</h3>'+
       '<div class="text-[11px] text-slate-500 mb-3">Role ka naam likhein aur jo tabs is role ko dikhane hain unhein tick karein. Staff Management sirf owner ko milta hai.</div>'+
@@ -2471,7 +2589,7 @@ function renderView(){
   if(curTab==='cust'){
     let filteredCusts = DATA.customers.filter(c => {
       let q = CUST_SEARCH.toLowerCase();
-      return !q || (c.name||'').toLowerCase().includes(q) || (c.phone||'').toLowerCase().includes(q) || (c.area||'').toLowerCase().includes(q);
+      return (!q || (c.name||'').toLowerCase().includes(q) || (c.phone||'').toLowerCase().includes(q) || (c.area||'').toLowerCase().includes(q)) && (!CUST_ROUTE_FILTER || (CUST_ROUTE_FILTER === 'none' ? !c.route_id : String(c.route_id) === CUST_ROUTE_FILTER));
     });
 
     let custRows = filteredCusts.map(c => {
@@ -2480,7 +2598,7 @@ function renderView(){
       let bTypeBadge = (c.default_bill_type === 'tax') ? '<span class="px-2 py-1 rounded text-xs font-bold bg-purple-100 text-purple-700 ml-1">Tax Invoice (GST:'+(c.gst_rate||18)+'%)</span>' : '<span class="px-2 py-1 rounded text-xs font-bold bg-slate-100 text-slate-700 ml-1">Simple Bill</span>';
       let bal = getCustBal(c.id);
       let cls = bal >= 0 ? 'text-red-600' : 'text-green-600';
-      return '<tr class="border-b"><td class="p-3 font-semibold">'+c.name+'<div class="text-xs text-slate-400">'+(c.phone||'-')+'</div></td><td class="p-3">'+(c.area||'-')+'</td><td class="p-3">'+regBadge+' '+bTypeBadge+'</td><td class="p-3 font-bold '+cls+'">Rs '+Math.abs(bal).toLocaleString()+'</td><td class="p-3 flex gap-1"><button onclick="openCustLedger(\''+c.id+'\')" class="px-2.5 py-1 bg-green-600 text-white rounded text-xs">Ledger</button><button onclick="editCust(\''+c.id+'\')" class="px-2 py-1 bg-blue-600 text-white rounded text-xs">✏️</button><button onclick="delCust(\''+c.id+'\')" class="px-2 py-1 bg-red-500 text-white rounded text-xs">X</button></td></tr>';
+      return '<tr class="border-b"><td class="p-3 font-semibold">'+c.name+'<div class="text-xs text-slate-400">'+(c.phone||'-')+'</div></td><td class="p-3">'+(c.area||'-')+'</td>'+custRouteCell(c)+'<td class="p-3">'+regBadge+' '+bTypeBadge+'</td><td class="p-3 font-bold '+cls+'">Rs '+Math.abs(bal).toLocaleString()+'</td><td class="p-3 flex gap-1"><button onclick="openCustLedger(\''+c.id+'\')" class="px-2.5 py-1 bg-green-600 text-white rounded text-xs">Ledger</button><button onclick="editCust(\''+c.id+'\')" class="px-2 py-1 bg-blue-600 text-white rounded text-xs">✏️</button><button onclick="delCust(\''+c.id+'\')" class="px-2 py-1 bg-red-500 text-white rounded text-xs">X</button></td></tr>';
     }).join('');
 
     v.innerHTML='<div class="card p-5 mb-6"><h3 id="custTitle" class="font-bold mb-3">Add Customer</h3>'+
@@ -2490,9 +2608,10 @@ function renderView(){
         '<input id="cArea" class="input" placeholder="Area">'+
         '<select id="cRegistered" class="input"><option value="false">Unregistered</option><option value="true">Registered</option></select>'+
       '</div>'+
-      '<div class="grid md:grid-cols-2 gap-3 mb-3">'+
+      '<div class="grid md:grid-cols-3 gap-3 mb-3">'+
         '<input id="cNtn" class="input" data-nocap placeholder="NTN / STRN / CNIC (invoice par aayega)">'+
         '<input id="cPerson" class="input" placeholder="Contact Person Name">'+
+        custFormRouteHtml()+
       '</div>'+
       '<div class="grid md:grid-cols-4 gap-3 bg-slate-50 p-3 rounded-xl">'+
         '<div><label class="text-[11px] font-bold text-slate-500">Default Bill Type</label><select id="cBillType" class="input mt-1"><option value="simple">Simple Bill</option><option value="tax">Tax Invoice</option></select></div>'+
@@ -2503,8 +2622,8 @@ function renderView(){
       '<div class="flex gap-2 mt-4"><button id="custBtn" onclick="saveCustomer()" class="btn-green flex-1">Save Customer</button><button id="custCancel" onclick="cancelCust()" class="hidden border px-5 rounded-xl">Cancel</button></div>'+
     '</div>'+
     buildImportCard('customers','Customers')+
-    '<div class="card p-5 mb-6"><input id="custSearchInput" class="input" placeholder="🔍 Search Customer by Name, Phone, or Area..." value="'+CUST_SEARCH+'" oninput="CUST_SEARCH=this.value; renderView();"></div>'+
-    '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Customer</th><th class="p-3">Area</th><th class="p-3">Status & Default Bill</th><th class="p-3">Balance</th><th class="p-3 text-left">Action</th></tr></thead><tbody>'+custRows+'</tbody></table></div>';
+    '<div class="card p-5 mb-6 flex flex-wrap gap-3"><input id="custSearchInput" class="input flex-1 min-w-[200px]" placeholder="🔍 Search Customer by Name, Phone, or Area..." value="'+CUST_SEARCH+'" oninput="CUST_SEARCH=this.value; renderView();">'+(isBooker() ? '' : custRouteFilterHtml())+'</div>'+
+    '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Customer</th><th class="p-3">Area</th><th class="p-3">Route</th><th class="p-3">Status & Default Bill</th><th class="p-3">Balance</th><th class="p-3 text-left">Action</th></tr></thead><tbody>'+custRows+'</tbody></table></div>';
     setTimeout(()=>{ let el = document.getElementById('custSearchInput'); if(el){ el.focus(); el.selectionStart = el.selectionEnd = el.value.length; } }, 50);
     return;
   }
@@ -3370,6 +3489,14 @@ function editCust(id){
   document.getElementById('cArea').value = c.area || '';
   document.getElementById('cNtn').value = c.ntn_cnic || '';
   document.getElementById('cPerson').value = c.contact_person || '';
+  let rs = document.getElementById('cRoute');
+  if(rs){
+    if(isBooker()){
+      if(c.route_id && !Array.from(rs.options).some(o => o.value === String(c.route_id))) rs.add(new Option(routeName(c.route_id) || '-', c.route_id));
+      if(c.route_id) rs.value = c.route_id;
+      rs.disabled = true;
+    } else rs.value = c.route_id || '';
+  }
   document.getElementById('cRegistered').value = (c.is_registered === true || String(c.is_registered) === 'true') ? 'true' : 'false';
   document.getElementById('cBillType').value = c.default_bill_type || 'simple';
   document.getElementById('cGstRate').value = c.gst_rate !== undefined ? c.gst_rate : 18;
@@ -3385,6 +3512,11 @@ function cancelCust(){
   EDIT_CUST_ID = null;
   ['cName', 'cPhone', 'cArea', 'cNtn', 'cPerson'].forEach(i => { if(document.getElementById(i)) document.getElementById(i).value = ''; });
   if(document.getElementById('cRegistered')) document.getElementById('cRegistered').value = 'false';
+  let rs0 = document.getElementById('cRoute');
+  if(rs0){
+    if(isBooker()){ rs0.disabled = !bookerAllRoutes(); if(LOGGED_IN_STAFF.default_route_id) rs0.value = LOGGED_IN_STAFF.default_route_id; }
+    else rs0.value = '';
+  }
   if(document.getElementById('cBillType')) document.getElementById('cBillType').value = 'simple';
   if(document.getElementById('cGstRate')) document.getElementById('cGstRate').value = '18';
   if(document.getElementById('cAddTaxRate')) document.getElementById('cAddTaxRate').value = '3';
@@ -3414,6 +3546,14 @@ async function saveCustomer(){
     add_tax_rate: addR,
     non_reg_tax_rate: nonR
   };
+  let rsel = document.getElementById('cRoute');
+  if(isBooker()){
+    if(!EDIT_CUST_ID){
+      let rv = rsel ? rsel.value : '';
+      if(!rv) return alert('Aap ka route set nahi hai. Owner se Staff Management mein route set karwayein.');
+      payload.route_id = rv;
+    }
+  } else if(rsel){ payload.route_id = rsel.value || null; }
   // NTN / Contact Person: sirf tab bhejein jab likha ho (ya pehle se save ho), taake SQL se pehle bhi customer save ho sake
   let ntnVal = (document.getElementById('cNtn').value || '').trim(), perVal = (document.getElementById('cPerson').value || '').trim();
   let oldC = EDIT_CUST_ID ? DATA.customers.find(x => String(x.id) === String(EDIT_CUST_ID)) : null;
