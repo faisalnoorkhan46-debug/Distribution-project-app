@@ -1811,7 +1811,7 @@ async function unfinalizeSelected(){
   await loadAll();
 }
 async function saveBrand(){
-  let n = (document.getElementById('brandName').value || '').trim();
+  let n = (document.getElementById('brandInput').value || '').trim();
   if(!n) return alert('Company ka naam likhein');
   if(DATA.brands.some(b => String(b.id) !== String(EDIT_BRAND_ID) && String(b.name || '').trim().toLowerCase() === n.toLowerCase())) return alert('Ye company pehle se maujood hai');
   let uid = await getUserId();
@@ -2700,7 +2700,7 @@ function renderView(){
       return '<tr class="border-b"><td class="p-3 font-semibold">'+esc(b.name)+'</td><td class="p-3 text-center">'+n+'</td><td class="p-3 flex gap-1"><button onclick="editBrand(\''+b.id+'\')" class="px-2 py-1 bg-blue-600 text-white rounded text-xs">✏️</button><button onclick="delBrand(\''+b.id+'\')" class="px-2 py-1 bg-red-500 text-white rounded text-xs">X</button></td></tr>';
     }).join('') || '<tr><td colspan=3 class="p-8 text-center text-slate-400">Abhi koi company register nahi hui</td></tr>';
     v.innerHTML='<div class="card p-5 mb-6"><h3 class="font-bold mb-3">'+(EDIT_BRAND_ID ? 'Edit Company' : 'Register Company')+'</h3>'+
-      '<div class="flex gap-2"><input id="brandName" class="input flex-1" placeholder="Company ka naam * (Brand / Manufacturer)" value="'+esc(EDIT_BRAND_ID ? ((DATA.brands.find(b => String(b.id) === String(EDIT_BRAND_ID)) || {}).name || '') : '')+'">'+
+      '<div class="flex gap-2"><input id="brandInput" class="input flex-1" placeholder="Company ka naam * (Brand / Manufacturer)" value="'+esc(EDIT_BRAND_ID ? ((DATA.brands.find(b => String(b.id) === String(EDIT_BRAND_ID)) || {}).name || '') : '')+'">'+
       '<button onclick="saveBrand()" class="btn-green !w-auto px-6">'+(EDIT_BRAND_ID ? 'Update' : 'Save Company')+'</button>'+(EDIT_BRAND_ID ? '<button onclick="cancelBrand()" class="border px-5 rounded-xl">Cancel</button>' : '')+'</div>'+
       '<div class="text-[11px] text-slate-500 mt-3">Yahan register ki hui companies Items mein dropdown se chuni jayengi. Naam badalne par us company ke saare items bhi update ho jayenge.</div></div>'+
       '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Company</th><th class="p-3">Items</th><th class="p-3 text-left">Action</th></tr></thead><tbody>'+brows+'</tbody></table></div>';
