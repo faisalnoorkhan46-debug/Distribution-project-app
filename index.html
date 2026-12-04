@@ -33,12 +33,12 @@ const supa = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: { persistSession: false }
 });
 
-let DATA={customers:[],items:[],bills:[],companies:[],ledgers:[],cust_ledgers:[],banks:[],purchases:[],salesmen:[],all_users:[], audit_logs:[], staff:[], staff_roles:[], invoice_formats:[], bill_returns:[], routes:[]};
+let DATA={customers:[],items:[],bills:[],companies:[],ledgers:[],cust_ledgers:[],banks:[],purchases:[],salesmen:[],all_users:[], audit_logs:[], staff:[], staff_roles:[], invoice_formats:[], bill_returns:[], routes:[], brands:[]};
 let CUR_CUSTOMER=null, CUR_COMPANY=null, SALE_ITEMS=[], PURCHASE_ITEMS=[], EDIT_ITEM_ID=null, EDIT_COMP_ID=null, EDIT_CUST_ID=null, EDIT_BILL_ID=null, EDIT_BANK_ID=null, EDIT_SALESMAN_ID=null, EDIT_STAFF_ID=null;
 let HIST_FILTERS = { inv: '', date: '', cust: '', type: '', booker: '' };
 let CUST_SEARCH = '', ITEM_SEARCH = '', COMP_SEARCH = '', SALESMAN_SEARCH = '', ACCOUNTS_SEARCH = '', STAFF_SEARCH = '', LAST_FOCUSED_HIST_ID = 'histInv';
 let SELECTED_SALESMAN_ID = '';
-let CUST_ROUTE_FILTER = '', EDIT_ROUTE_ID = null;
+let CUST_ROUTE_FILTER = '', EDIT_ROUTE_ID = null, EDIT_BRAND_ID = null;
 let CURRENT_USER_ROLE = 'user';
 let LOGGED_IN_STAFF = null;
 
@@ -63,6 +63,7 @@ let USER_TABS=[
   {id:'staff_mgmt',label:'Staff Management',icon:'🧑‍💻'},
   {id:'reports',label:'Reports',icon:'📈'},
   {id:'banks',label:'Banks & Accounts',icon:'🏦'},
+  {id:'brands',label:'Companies',icon:'🏷️'},
   {id:'item',label:'Items',icon:'📦'},
   {id:'company',label:'Vendors',icon:'🏢'}
 ];
@@ -81,6 +82,7 @@ const PERM_TABS = [
   {id:'cust',label:'Customers',icon:'👥'},
   {id:'reports',label:'Reports',icon:'📈'},
   {id:'banks',label:'Banks & Accounts',icon:'🏦'},
+  {id:'brands',label:'Companies',icon:'🏷️'},
   {id:'item',label:'Items',icon:'📦'},
   {id:'company',label:'Vendors',icon:'🏢'}
 ];
@@ -449,8 +451,8 @@ function buildImportCard(kind, label){
 function downloadTemplate(kind){
   if(!window.XLSX) return alert('Excel library load nahi hui. Internet check kar ke page refresh karein.');
   let samples = {
-    items: [['Item Name', 'Company', 'Vendor', 'Purchase Cost', 'Sale Price', 'Stock (Pcs)', 'Ctn Size'], ['Biscuit 50g', 'Peek Freans', 'ABC Traders', 8, 10, 240, 24]],
-    customers: [['Name', 'Phone', 'Area', 'Registered (Yes/No)', 'Bill Type (Simple/Tax)', 'Opening Balance', 'Route'], ['Ali Store', '0300-1234567', 'Gulshan', 'No', 'Simple', 5000, 'Route 1']],
+    items: [['Item Name', 'Company', 'Vendor', 'Purchase Cost', 'Sale Price', 'Trade Price', 'Stock (Pcs)', 'Ctn Size'], ['Biscuit 50g', 'Peek Freans', 'ABC Traders', 8, 10, 9, 240, 24]],
+    customers: [['Name', 'Phone', 'Area', 'Registered (Yes/No)', 'Bill Type (Simple/Tax)', 'Opening Balance', 'Route', 'NTN', 'STN', 'CNIC'], ['Ali Store', '0300-1234567', 'Gulshan', 'No', 'Simple', 5000, 'Route 1', '1234567-8', '', '35202-1234567-1']],
     vendors: [['Vendor Name', 'Phone', 'Address', 'Opening Balance'], ['ABC Traders', '0321-1234567', 'Rawalpindi', 0]]
   };
   let wb = XLSX.utils.book_new();
@@ -495,6 +497,7 @@ async function importExcel(kind, input){
           name: name, vendor: String(pickVal(r, ['vendor', 'vendorname', 'supplier'])).trim(), company: String(pickVal(r, ['company', 'companyname', 'brand', 'manufacturer'])).trim(),
           pur: toNum(pickVal(r, ['purchasecost', 'purchaseprice', 'cost', 'costprice'])),
           sale: toNum(pickVal(r, ['saleprice', 'sellingprice', 'price', 'rate', 'salecost'])),
+          tp: toNum(pickVal(r, ['tradeprice', 'tp', 'traderate'])),
           stock: toNum(pickVal(r, ['stockpcs', 'stock', 'openingstock', 'qty', 'quantity'])),
           ctn: toNum(pickVal(r, ['ctnsize', 'pcsperctn', 'ctn', 'ctnpcs', 'carton', 'cartonsize']))
         });
@@ -507,13 +510,21 @@ async function importExcel(kind, input){
         if(vr.error) return alert('Vendors add nahi ho sake: ' + vr.error.message);
         DATA.companies = await safeLoad('companies');
       }
+      let bm = {};
+      list.forEach(x => { if(x.company){ let k = x.company.toLowerCase(); if(!bm[k] && !DATA.brands.some(b => String(b.name || '').trim().toLowerCase() === k)) bm[k] = x.company; } });
+      let newBrands = Object.values(bm);
+      if(newBrands.length){
+        let br = await insertChunks('item_companies', newBrands.map(n => ({ user_id: uid, name: n })));
+        if(br.error) return alert('Companies add nahi ho sakin: ' + br.error.message);
+        DATA.brands = await safeLoad('brands');
+      }
       let payload = list.map(x => {
         let comp = x.vendor ? DATA.companies.find(c => String(c.name || '').trim().toLowerCase() === x.vendor.toLowerCase()) : null;
-        return { user_id: uid, name: x.name, company_id: comp ? comp.id : null, purchase_cost: x.pur, sale_price: x.sale, sale_cost: x.sale, current_stock: x.stock, ctn_pcs: x.ctn, company: x.company };
+        return { user_id: uid, name: x.name, company_id: comp ? comp.id : null, purchase_cost: x.pur, sale_price: x.sale, sale_cost: x.sale, current_stock: x.stock, ctn_pcs: x.ctn, company: x.company, trade_price: x.tp };
       });
       let r1 = await insertChunks('items', payload);
       if(r1.error) return alert('Upload beech mein ruk gaya (' + r1.done.length + ' items add hue): ' + r1.error.message);
-      alert('✅ ' + payload.length + ' items add ho gaye!' + (newVendors.length ? '\n' + newVendors.length + ' naye vendors bhi ban gaye.' : ''));
+      alert('✅ ' + payload.length + ' items add ho gaye!' + (newVendors.length ? '\n' + newVendors.length + ' naye vendors bhi ban gaye.' : '') + (newBrands.length ? '\n' + newBrands.length + ' nayi companies bhi register ho gayin.' : ''));
     }
 
     else if(kind === 'customers'){
@@ -531,7 +542,10 @@ async function importExcel(kind, input){
           name: name, phone: phone, area: String(pickVal(r, ['area', 'city', 'location'])).trim(),
           reg: isYes(pickVal(r, ['registeredyesno', 'registered', 'isregistered'])), tax: bt === 'tax',
           open: toNum(pickVal(r, ['openingbalance', 'opening', 'balance', 'udhaar'])),
-          route: String(pickVal(r, ['route', 'routename'])).trim()
+          route: String(pickVal(r, ['route', 'routename'])).trim(),
+          ntn: String(pickVal(r, ['ntn', 'ntnno', 'ntnnumber'])).trim(),
+          stn: String(pickVal(r, ['stn', 'strn', 'stnno', 'strnno', 'salestaxno'])).trim(),
+          cnic: String(pickVal(r, ['cnic', 'cnicno', 'idcard']) ).trim()
         });
       });
       if(!list.length) return alert('Koi naya customer nahi mila. (Pehle se maujood: ' + dup + ', naam khali: ' + bad + ')');
@@ -551,7 +565,7 @@ async function importExcel(kind, input){
         let rid = null;
         if(isBooker()) rid = (bookerAllRoutes() && x.route && rmap[x.route.toLowerCase()]) || defRoute;
         else if(x.route) rid = rmap[x.route.toLowerCase()] || null;
-        return { user_id: uid, name: x.name, phone: x.phone, area: x.area, is_registered: x.reg, default_bill_type: x.tax ? 'tax' : 'simple', gst_rate: 18, add_tax_rate: 3, non_reg_tax_rate: 0.25, route_id: rid };
+        return { user_id: uid, name: x.name, phone: x.phone, area: x.area, is_registered: x.reg, default_bill_type: x.tax ? 'tax' : 'simple', gst_rate: 18, add_tax_rate: 3, non_reg_tax_rate: 0.25, route_id: rid, ntn_cnic: x.ntn || null, stn: x.stn || null, cnic: x.cnic || null };
       });
       if(isBooker() && payload.some(p => !p.route_id)) return alert('Aap ka route set nahi hai. Owner se Staff Management mein route set karwayein.');
       let r1 = await insertChunks('customers', payload, 'id');
@@ -596,7 +610,7 @@ async function importExcel(kind, input){
 // ==================== REAL-TIME UPDATE ====================
 let RT_CHANNEL = null, RT_TIMER = null, RT_POLL = null;
 const RT_DIRTY = new Set();
-const RT_MAP = { bills:'bills', customers:'customers', items:'items', companies:'companies', vendor_ledgers:'ledgers', customer_ledger:'cust_ledgers', banks:'banks', purchases:'purchases', purchase_items:'purchases', staff:'staff', staff_roles:'staff_roles', bill_returns:'bill_returns', routes:'routes', profiles:'all_users', audit_logs:'audit_logs' };
+const RT_MAP = { bills:'bills', customers:'customers', items:'items', companies:'companies', vendor_ledgers:'ledgers', customer_ledger:'cust_ledgers', banks:'banks', purchases:'purchases', purchase_items:'purchases', staff:'staff', staff_roles:'staff_roles', bill_returns:'bill_returns', routes:'routes', item_companies:'brands', profiles:'all_users', audit_logs:'audit_logs' };
 
 function stopRealtime(){
   if(RT_CHANNEL){ try { supa.removeChannel(RT_CHANNEL); } catch(_) {} RT_CHANNEL = null; }
@@ -611,7 +625,7 @@ function onLiveChange(table){
 }
 function ensureRealtime(){
   if(RT_CHANNEL || !APP_READY_UID) return;
-  let tables = CURRENT_USER_ROLE === 'super_admin' ? ['profiles', 'staff', 'audit_logs'] : ['bills', 'customers', 'items', 'companies', 'customer_ledger', 'vendor_ledgers', 'banks', 'purchases', 'purchase_items', 'staff', 'staff_roles', 'bill_returns', 'routes'];
+  let tables = CURRENT_USER_ROLE === 'super_admin' ? ['profiles', 'staff', 'audit_logs'] : ['bills', 'customers', 'items', 'companies', 'customer_ledger', 'vendor_ledgers', 'banks', 'purchases', 'purchase_items', 'staff', 'staff_roles', 'bill_returns', 'routes', 'item_companies'];
   let ch = supa.channel('qnh-live-' + APP_READY_UID);
   tables.forEach(t => ch.on('postgres_changes', { event: '*', schema: 'public', table: t }, () => onLiveChange(t)));
   ch.subscribe(status => {
@@ -739,10 +753,10 @@ function renderOrdersView(v){
       '<td class="p-3 font-semibold">' + esc(c ? c.name : '-') + '<div class="text-[10px] text-slate-400">' + esc(c ? (c.area || '') : '') + '</div></td>' +
       '<td class="p-3 text-xs text-slate-600">' + names + '</td>' +
       '<td class="p-3 font-bold">Rs ' + Number(b.total_amount || 0).toLocaleString() + '</td>' +
-      '<td class="p-3"><div class="flex gap-1 justify-center"><button onclick="printInvoice(\'' + b.id + '\')" class="px-2 py-1 bg-green-600 text-white rounded-lg text-xs">🖨️</button>' +
+      remarksCell(b) + '<td class="p-3"><div class="flex gap-1 justify-center"><button onclick="viewInvoice(\'' + b.id + '\')" class="px-2 py-1 bg-slate-700 text-white rounded-lg text-xs">👁 View</button><button onclick="printInvoice(\'' + b.id + '\')" class="px-2 py-1 bg-green-600 text-white rounded-lg text-xs">🖨️</button>' +
         (isOwner ? '<button onclick="editBill(\'' + b.id + '\')" class="px-2 py-1 bg-blue-600 text-white rounded-lg text-xs">✏️ Edit</button><button onclick="cancelOrder(\'' + b.id + '\')" class="px-2 py-1 bg-red-500 text-white rounded-lg text-xs">✕</button>' : '') +
       '</div></td></tr>';
-  }).join('') || '<tr><td colspan="' + (isOwner ? 8 : 7) + '" class="p-8 text-center text-slate-400">Koi pending order nahi hai</td></tr>';
+  }).join('') || '<tr><td colspan="' + (isOwner ? 9 : 8) + '" class="p-8 text-center text-slate-400">Koi pending order nahi hai</td></tr>';
 
   v.innerHTML =
     '<div class="card p-4 mb-4 flex flex-wrap gap-3 items-center">' +
@@ -755,7 +769,7 @@ function renderOrdersView(v){
     '</div>' +
     '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr>' +
       (isOwner ? '<th class="p-3 text-center"><input type="checkbox" onclick="toggleSelectAllOrders(this)"></th>' : '') +
-      '<th class="p-3 text-left">Invoice</th><th class="p-3 text-left">Date & Time</th><th class="p-3 text-left">Booker</th><th class="p-3 text-left">Customer</th><th class="p-3 text-left">Items</th><th class="p-3 text-left">Amount</th><th class="p-3 text-center">Action</th>' +
+      '<th class="p-3 text-left">Invoice</th><th class="p-3 text-left">Date & Time</th><th class="p-3 text-left">Booker</th><th class="p-3 text-left">Customer</th><th class="p-3 text-left">Items</th><th class="p-3 text-left">Amount</th><th class="p-3 text-left">Remarks</th><th class="p-3 text-center">Action</th>' +
     '</tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 async function cancelOrder(id){
@@ -1137,7 +1151,7 @@ function buildGridInvoicePage(b, cfg, cust, sal){
   let custGrid = '<table class="gc">' +
     '<tr>' + cl('SHOP NAME', esc(cust ? cust.name : 'Walk-in Customer')) + cl('AREA', esc(cust && cust.area ? cust.area : '')) + '</tr>' +
     '<tr>' + cl('PERSON NAME', esc(cust && cust.contact_person ? cust.contact_person : '')) + cl('CONTACT NO.', esc(cust && cust.phone ? cust.phone : '')) + '</tr>' +
-    '<tr>' + cl('NTN / STRN / CNIC #', esc(cust && cust.ntn_cnic ? cust.ntn_cnic : '')) + (cfg.showSalesman ? cl('BOOKER', esc(sal ? sal.name : '')) : '<td class="l"></td><td class="v"></td>') + '</tr></table>';
+    '<tr>' + cl('NTN / STRN / CNIC #', esc(custTaxIds(cust))) + (cfg.showSalesman ? cl('BOOKER', esc(sal ? sal.name : '')) : '<td class="l"></td><td class="v"></td>') + '</tr></table>';
 
   let foot = (cfg.terms ? '<div class="foot"><b>Terms:</b> ' + esc(cfg.terms) + '</div>' : '') + (cfg.footer ? '<div class="foot" style="text-align:center">' + esc(cfg.footer) + '</div>' : '') + ((cfg.sign1 || cfg.sign2) ? '<div class="sign"><div>' + esc(cfg.sign1) + '</div><div>' + esc(cfg.sign2) + '</div></div>' : '');
   return '<div class="inv' + invPageClass(cfg, items.length) + '">' + head + custGrid + '<table class="gt">' + colgroup + '<thead>' + thead + '</thead><tbody>' + body + '</tbody></table>' + foot + '</div>';
@@ -1712,6 +1726,120 @@ async function delRoute(id){
   loadAll();
 }
 
+// ==================== BATCH 6 HELPERS ====================
+function brandSelectHtml(){
+  return '<select id="iCompany" class="input"><option value="">Select Company</option>' +
+    DATA.brands.map(b => '<option value="' + esc(b.name) + '">' + esc(b.name) + '</option>').join('') + '</select>';
+}
+function priceCompanyNames(){
+  let m = {};
+  DATA.brands.forEach(b => { let n = String(b.name || '').trim(); if(n) m[n.toLowerCase()] = n; });
+  DATA.items.forEach(i => { let n = String(i.company || '').trim(); if(n && !m[n.toLowerCase()]) m[n.toLowerCase()] = n; });
+  return Object.values(m).sort((a, b) => a.localeCompare(b));
+}
+function priceListControlsHtml(){
+  return '<div class="min-w-[180px]"><label class="text-xs font-semibold text-slate-500">Company (Price List ke liye)</label><select class="input mt-1" onchange="setRep(\'comp\', this.value)"><option value="">Sab Companies</option>' +
+    priceCompanyNames().map(n => '<option value="' + esc(n) + '"' + (REP.comp === n ? ' selected' : '') + '>' + esc(n) + '</option>').join('') + '</select></div>' +
+    (LOGGED_IN_STAFF ? '' : '<label class="flex items-center gap-1 text-xs pb-2.5 cursor-pointer"><input type="checkbox" ' + (REP.pcost ? 'checked ' : '') + 'onchange="setRep(\'pcost\', this.checked)"> Purchase rate bhi</label>');
+}
+function pdfPriceList(){
+  let wantCost = !!REP.pcost && !LOGGED_IN_STAFF;
+  let comp = REP.comp || '';
+  let items = DATA.items.filter(i => !comp || String(i.company || '').trim().toLowerCase() === comp.toLowerCase());
+  if(!items.length) return alert('Koi item nahi mila.');
+  let n2 = n => Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 2 });
+  let groups = {};
+  items.forEach(i => { let k = String(i.company || '').trim() || 'Company nahi'; (groups[k] = groups[k] || []).push(i); });
+  let cols = wantCost ? 5 : 4, body = [];
+  Object.keys(groups).sort((a, b) => a.localeCompare(b)).forEach(k => {
+    body.push([{ content: k.toUpperCase(), colSpan: cols, styles: { fillColor: [226, 232, 240], fontStyle: 'bold', textColor: 20 } }]);
+    groups[k].sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''))).forEach(i => {
+      let row = [i.name, i.ctn_pcs || '-', n2(i.trade_price), n2(i.sale_price || i.sale_cost)];
+      if(wantCost) row.push(n2(i.purchase_cost));
+      body.push(row);
+    });
+  });
+  let head = ['Item', 'Ctn Size (Pcs)', 'Trade Price (TP)', 'Sale Rate'];
+  if(wantCost) head.push('Purchase Rate');
+  openPdf('Price List', (comp ? 'Company: ' + comp : 'Sab Companies') + '   |   Items: ' + items.length, head, body, null, wantCost ? [1, 2, 3, 4] : [1, 2, 3]);
+}
+function custTaxIds(c){
+  if(!c) return '';
+  let multi = !!(c.stn || c.cnic), p = [];
+  if(c.ntn_cnic) p.push((multi ? 'NTN: ' : '') + c.ntn_cnic);
+  if(c.stn) p.push('STRN: ' + c.stn);
+  if(c.cnic) p.push('CNIC: ' + c.cnic);
+  return p.join(' | ');
+}
+function remarksCell(b){
+  if(isBooker()) return '<td class="p-3 text-xs text-amber-800 max-w-[220px]">' + esc(b.remarks || '-') + '</td>';
+  return '<td class="p-3"><textarea rows="2" class="input !py-1 !text-xs min-w-[180px]" placeholder="Instruction likhein..." onchange="saveRemark(\'' + b.id + '\', this.value)">' + esc(b.remarks || '') + '</textarea></td>';
+}
+async function saveRemark(id, val){
+  let t = String(val || '').trim();
+  let { data, error } = await supa.from('bills').update({ remarks: t || null }).eq('id', id).select('id');
+  if(error) return alert(/remarks/i.test(error.message) ? 'Pehle Supabase mein naya SQL (batch6.sql) chalayein.' : 'Remarks save nahi hui: ' + error.message);
+  if(!data || !data.length) return alert('Remarks save nahi hui (ijazat nahi).');
+  let b = DATA.bills.find(x => String(x.id) === String(id));
+  if(b) b.remarks = t || null;
+  toast('Remarks save ho gayi');
+}
+async function unfinalizeSelected(){
+  if(LOGGED_IN_STAFF) return alert('Sirf owner unfinalize kar sakta hai.');
+  let ids = [...document.querySelectorAll('.inv-checkbox:checked')].map(cb => cb.value);
+  if(!ids.length) return alert('Kam az kam ek bill select karein!');
+  let all = ids.map(id => DATA.bills.find(b => String(b.id) === String(id))).filter(b => b && isFinal(b));
+  let blocked = all.filter(b => hasActiveReturn(b.id));
+  let bills = all.filter(b => !hasActiveReturn(b.id));
+  if(!bills.length) return alert(blocked.length ? 'In bills par return ban chuka hai (' + blocked.map(b => b.invoice_no).join(', ') + '). Pehle Returns mein wo return cancel karein.' : 'Koi bill nahi mila.');
+  let msg = bills.length + ' bill(s) unfinalize karein?\nYe wapas Orders (Pending) mein chale jayenge, stock wapas barh jayega aur customer ke hisab se ye sale hat jayegi.';
+  if(blocked.length) msg += '\n\n⚠️ Return wale bills skip honge: ' + blocked.map(b => b.invoice_no).join(', ');
+  if(!confirm(msg)) return;
+  let uid = await getUserId();
+  let done = 0;
+  for(let b of bills){
+    let items = parseBillItems(b);
+    let reset = items.map(i => { let o = Object.assign({}, i); delete o.sd; return o; });
+    let { data: upd, error } = await supa.from('bills').update({ is_finalized: false, finalized_at: null, items: JSON.stringify(reset) }).eq('id', b.id).or('is_finalized.is.null,is_finalized.eq.true').select('id');
+    if(error){ alert('Unfinalize mein error: ' + error.message); break; }
+    if(!upd || !upd.length) continue;
+    await applyStockChanges(items, []);
+    await supa.from('customer_ledger').delete().eq('user_id', uid).eq('bill_no', b.invoice_no).eq('type', 'sale');
+    done++;
+  }
+  if(done) alert('✅ ' + done + ' bill(s) unfinalize ho gaye aur Orders (Pending) mein chale gaye.');
+  await loadAll();
+}
+async function saveBrand(){
+  let n = (document.getElementById('brandName').value || '').trim();
+  if(!n) return alert('Company ka naam likhein');
+  if(DATA.brands.some(b => String(b.id) !== String(EDIT_BRAND_ID) && String(b.name || '').trim().toLowerCase() === n.toLowerCase())) return alert('Ye company pehle se maujood hai');
+  let uid = await getUserId();
+  if(EDIT_BRAND_ID){
+    let old = DATA.brands.find(b => String(b.id) === String(EDIT_BRAND_ID));
+    let r = await supa.from('item_companies').update({ name: n }).eq('id', EDIT_BRAND_ID);
+    if(r.error) return alert(/duplicate|unique/i.test(r.error.message) ? 'Ye company pehle se maujood hai' : r.error.message);
+    if(old && old.name !== n) await supa.from('items').update({ company: n }).eq('user_id', uid).eq('company', old.name);
+  } else {
+    let r = await supa.from('item_companies').insert([{ user_id: uid, name: n }]);
+    if(r.error) return alert(/item_companies/i.test(r.error.message) && /exist|relation|schema/i.test(r.error.message) ? 'Pehle Supabase mein naya SQL (batch6.sql) chalayein.' : (/duplicate|unique/i.test(r.error.message) ? 'Ye company pehle se maujood hai' : r.error.message));
+  }
+  EDIT_BRAND_ID = null;
+  loadAll();
+}
+function editBrand(id){ EDIT_BRAND_ID = id; renderView(); window.scrollTo({ top: 0, behavior: 'smooth' }); }
+function cancelBrand(){ EDIT_BRAND_ID = null; renderView(); }
+async function delBrand(id){
+  let b = DATA.brands.find(x => String(x.id) === String(id));
+  if(!b) return;
+  let n = DATA.items.filter(i => String(i.company || '').trim().toLowerCase() === String(b.name || '').trim().toLowerCase()).length;
+  if(n) return alert('Is company ke ' + n + ' items hain. Pehle un items ki company badlein, phir delete karein.');
+  if(!confirm('Company "' + b.name + '" delete karein?')) return;
+  let { error } = await supa.from('item_companies').delete().eq('id', id);
+  if(error) return alert(error.message);
+  loadAll();
+}
+
 function canAccessTab(id){
   if(!LOGGED_IN_STAFF) return true;
   if(id === 'staff_mgmt' || id === 'routes') return false;
@@ -2062,6 +2190,7 @@ async function safeLoad(table){
     else if(table==='purchases') res = await supa.from('purchases').select('*, purchase_items(*)').eq('user_id', userId).order('created_at',{ascending:false});
     else if(table==='salesmen') res = await supa.from('salesmen').select('*').eq('user_id', userId).order('name');
     else if(table==='bill_returns') res = await supa.from('bill_returns').select('*').eq('user_id', userId).order('created_at',{ascending:false}).limit(500);
+    else if(table==='brands') res = await supa.from('item_companies').select('*').eq('user_id', userId).order('name');
     else if(table==='routes') res = await supa.from('routes').select('*').eq('user_id', userId).order('name');
     else if(table==='staff_roles') res = await supa.from('staff_roles').select('*').eq('user_id', userId).order('created_at',{ascending:true});
     else if(table==='staff'){
@@ -2092,6 +2221,7 @@ async function loadAll(){
   DATA.salesmen = await safeLoad('salesmen');
   DATA.staff = await safeLoad('staff');
   DATA.routes = await safeLoad('routes');
+  DATA.brands = await safeLoad('brands');
   if(LOGGED_IN_STAFF){
     let me = DATA.staff.find(x => String(x.id) === String(LOGGED_IN_STAFF.id));
     if(me){ LOGGED_IN_STAFF.default_route_id = me.default_route_id; LOGGED_IN_STAFF.all_routes_access = me.all_routes_access; }
@@ -2475,7 +2605,7 @@ function renderView(){
       '<div class="card p-4"><div class="flex flex-wrap items-end gap-3">' +
         '<div><label class="text-xs font-semibold text-slate-500">From Date</label><input type="date" class="input mt-1" value="' + REP.from + '" onchange="setRep(\'from\', this.value)"></div>' +
         '<div><label class="text-xs font-semibold text-slate-500">To Date</label><input type="date" class="input mt-1" value="' + REP.to + '" onchange="setRep(\'to\', this.value)"></div>' +
-        '<div class="min-w-[200px]"><label class="text-xs font-semibold text-slate-500">Customer (Item Report ke liye)</label><select class="input mt-1" onchange="setRep(\'cust\', this.value)">' + custOpts + '</select></div>' +
+        '<div class="min-w-[200px]"><label class="text-xs font-semibold text-slate-500">Customer (Item Report ke liye)</label><select class="input mt-1" onchange="setRep(\'cust\', this.value)">' + custOpts + '</select></div>' + priceListControlsHtml() +
         '<button onclick="clearRepFilters()" class="border px-4 py-2.5 rounded-xl text-sm">Clear Filters</button>' +
       '</div>' +
       '<details class="mt-3"><summary class="text-xs font-bold text-slate-600 cursor-pointer">Khaas invoices select karein (optional) - Item Report ke liye</summary>' +
@@ -2486,6 +2616,7 @@ function renderView(){
         tile('📦', 'Invoice-wise Item Report (Ctn / Pcs)', 'Selected invoices ka item-wise total: kitne Ctn aur kitne Pcs.', 'pdfItemReport()') +
         tile('👥', 'Customer-wise Sale Report', 'Har customer ki kul sale, invoices aur pieces.', 'pdfCustomerSale()') +
         tile('🏦', 'Bank & Wallet Collections', 'Har bank / wallet mein kitni wasooli hui.', 'pdfBankReport()') +
+        tile('💰', 'Price List (Company-wise)', 'Company ke hisab se items ki Trade Price aur Sale Rate ki list.', 'pdfPriceList()') +
         tile('📊', 'System Summary Report', 'Poore system ka khulasa: sale, balances, customers, items.', 'pdfSummaryReport()') +
       '</div></div>';
     return;
@@ -2562,6 +2693,20 @@ function renderView(){
     return;
   }
 
+  // ==================== COMPANIES TAB ====================
+  if(curTab==='brands'){
+    let brows = DATA.brands.map(b => {
+      let n = DATA.items.filter(i => String(i.company || '').trim().toLowerCase() === String(b.name || '').trim().toLowerCase()).length;
+      return '<tr class="border-b"><td class="p-3 font-semibold">'+esc(b.name)+'</td><td class="p-3 text-center">'+n+'</td><td class="p-3 flex gap-1"><button onclick="editBrand(\''+b.id+'\')" class="px-2 py-1 bg-blue-600 text-white rounded text-xs">✏️</button><button onclick="delBrand(\''+b.id+'\')" class="px-2 py-1 bg-red-500 text-white rounded text-xs">X</button></td></tr>';
+    }).join('') || '<tr><td colspan=3 class="p-8 text-center text-slate-400">Abhi koi company register nahi hui</td></tr>';
+    v.innerHTML='<div class="card p-5 mb-6"><h3 class="font-bold mb-3">'+(EDIT_BRAND_ID ? 'Edit Company' : 'Register Company')+'</h3>'+
+      '<div class="flex gap-2"><input id="brandName" class="input flex-1" placeholder="Company ka naam * (Brand / Manufacturer)" value="'+esc(EDIT_BRAND_ID ? ((DATA.brands.find(b => String(b.id) === String(EDIT_BRAND_ID)) || {}).name || '') : '')+'">'+
+      '<button onclick="saveBrand()" class="btn-green !w-auto px-6">'+(EDIT_BRAND_ID ? 'Update' : 'Save Company')+'</button>'+(EDIT_BRAND_ID ? '<button onclick="cancelBrand()" class="border px-5 rounded-xl">Cancel</button>' : '')+'</div>'+
+      '<div class="text-[11px] text-slate-500 mt-3">Yahan register ki hui companies Items mein dropdown se chuni jayengi. Naam badalne par us company ke saare items bhi update ho jayenge.</div></div>'+
+      '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Company</th><th class="p-3">Items</th><th class="p-3 text-left">Action</th></tr></thead><tbody>'+brows+'</tbody></table></div>';
+    return;
+  }
+
   if(curTab==='item'){
     let compOptions = DATA.companies.map(c => '<option value="'+c.id+'">'+c.name+'</option>').join('');
     
@@ -2575,13 +2720,13 @@ function renderView(){
     let itemRows = filteredItems.map(it => {
       let comp=DATA.companies.find(x=>x.id===it.company_id);
       let lastPur = getLastPurchaseRate(it.id);
-      return '<tr class="border-b"><td class="p-3 font-semibold">'+it.name+'<div class="text-[10px] text-slate-500">Last Pur Cost: Rs '+lastPur+'</div></td><td class="p-3 text-xs font-semibold">'+esc(it.company||'-')+'</td><td class="p-3 text-xs">'+(comp?.name||'-')+'</td><td class="p-3 font-bold">Rs '+(it.sale_price||it.sale_cost||0)+'</td><td class="p-3 text-xs">'+fmtCtnPcs(it.current_stock, it.ctn_pcs)+'</td><td class="p-3 flex gap-1"><button onclick="editItem(\''+it.id+'\')" class="px-2 py-1 bg-blue-600 text-white rounded text-xs">✏️</button><button onclick="delItem(\''+it.id+'\')" class="px-2 py-1 bg-red-500 text-white rounded text-xs">X</button></td></tr>';
+      return '<tr class="border-b"><td class="p-3 font-semibold">'+it.name+'<div class="text-[10px] text-slate-500">Last Pur Cost: Rs '+lastPur+'</div></td><td class="p-3 text-xs font-semibold">'+esc(it.company||'-')+'</td><td class="p-3 text-xs">'+(comp?.name||'-')+'</td><td class="p-3 font-bold">Rs '+(it.sale_price||it.sale_cost||0)+'</td><td class="p-3 text-xs">Rs '+(it.trade_price||0)+'</td><td class="p-3 text-xs">'+fmtCtnPcs(it.current_stock, it.ctn_pcs)+'</td><td class="p-3 flex gap-1"><button onclick="editItem(\''+it.id+'\')" class="px-2 py-1 bg-blue-600 text-white rounded text-xs">✏️</button><button onclick="delItem(\''+it.id+'\')" class="px-2 py-1 bg-red-500 text-white rounded text-xs">X</button></td></tr>';
     }).join('');
 
-    v.innerHTML='<div class="card p-5 mb-6"><h3 id="itemTitle" class="font-bold mb-3">Add Item</h3><div class="grid md:grid-cols-3 gap-3"><input id="iName" class="input" placeholder="Item Name *"><select id="iComp" class="input"><option value="">Select Vendor</option>'+compOptions+'</select><input id="iCompany" list="companyList" class="input" placeholder="Company (Brand / Manufacturer)">'+companyListHtml()+'<input id="iCat" class="input" placeholder="Category"><input id="iPur" type="number" class="input" placeholder="Purchase Cost"><input id="iSale" type="number" class="input" placeholder="Sale Price (per Pcs) *"><input id="iStock" type="number" class="input" placeholder="Stock (Pcs)"><input id="iCtn" type="number" min="0" class="input" placeholder="Ctn Size (1 Ctn = kitne Pcs)"></div><div class="flex gap-2 mt-4"><button id="itemBtn" onclick="saveItem()" class="btn-green flex-1">Save Item</button><button id="itemCancel" onclick="cancelItem()" class="hidden border px-5 rounded-xl">Cancel</button></div></div>'+
+    v.innerHTML='<div class="card p-5 mb-6"><h3 id="itemTitle" class="font-bold mb-3">Add Item</h3><div class="grid md:grid-cols-3 gap-3"><input id="iName" class="input" placeholder="Item Name *"><select id="iComp" class="input"><option value="">Select Vendor</option>'+compOptions+'</select>'+brandSelectHtml()+'<input id="iCat" class="input" placeholder="Category"><input id="iPur" type="number" class="input" placeholder="Purchase Rate (per Pcs)"><input id="iSale" type="number" class="input" placeholder="Sale Rate (per Pcs) *"><input id="iTp" type="number" class="input" placeholder="Trade Price (TP) per Pcs"><input id="iStock" type="number" class="input" placeholder="Stock (Pcs)"><input id="iCtn" type="number" min="0" class="input" placeholder="Ctn Size (1 Ctn = kitne Pcs)"></div><div class="flex gap-2 mt-4"><button id="itemBtn" onclick="saveItem()" class="btn-green flex-1">Save Item</button><button id="itemCancel" onclick="cancelItem()" class="hidden border px-5 rounded-xl">Cancel</button></div></div>'+
     buildImportCard('items','Items')+
     '<div class="card p-5 mb-6"><input id="itemSearchInput" class="input" placeholder="🔍 Search Item by Name, Vendor, or Category..." value="'+ITEM_SEARCH+'" oninput="ITEM_SEARCH=this.value; renderView();"></div>'+
-    '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Item</th><th class="p-3">Company</th><th class="p-3">Vendor</th><th class="p-3">Sale / Pcs</th><th class="p-3">Stock</th><th class="p-3">Action</th></tr></thead><tbody>'+itemRows+'</tbody></table></div>';
+    '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Item</th><th class="p-3">Company</th><th class="p-3">Vendor</th><th class="p-3">Sale / Pcs</th><th class="p-3">TP / Pcs</th><th class="p-3">Stock</th><th class="p-3">Action</th></tr></thead><tbody>'+itemRows+'</tbody></table></div>';
     setTimeout(()=>{ let el = document.getElementById('itemSearchInput'); if(el){ el.focus(); el.selectionStart = el.selectionEnd = el.value.length; } }, 50);
     return;
   }
@@ -2609,7 +2754,9 @@ function renderView(){
         '<select id="cRegistered" class="input"><option value="false">Unregistered</option><option value="true">Registered</option></select>'+
       '</div>'+
       '<div class="grid md:grid-cols-3 gap-3 mb-3">'+
-        '<input id="cNtn" class="input" data-nocap placeholder="NTN / STRN / CNIC (invoice par aayega)">'+
+        '<input id="cNtn" class="input" data-nocap placeholder="NTN">'+
+        '<input id="cStn" class="input" data-nocap placeholder="STN / STRN">'+
+        '<input id="cCnic" class="input" data-nocap placeholder="CNIC">'+
         '<input id="cPerson" class="input" placeholder="Contact Person Name">'+
         custFormRouteHtml()+
       '</div>'+
@@ -2712,7 +2859,7 @@ function renderView(){
         '<option value="tax" '+(HIST_FILTERS.type==='tax'?'selected':'')+'>Tax Invoice</option>'+
       '</select>'+
     '</div>'+
-    '<div class="mb-3"><button onclick="printSelectedInvoices()" class="bg-slate-900 text-white px-4 py-2 rounded-xl text-xs font-bold shadow hover:bg-slate-800">🖨️ Print Selected Bills</button></div>'+
+    '<div class="mb-3"><button onclick="printSelectedInvoices()" class="bg-slate-900 text-white px-4 py-2 rounded-xl text-xs font-bold shadow hover:bg-slate-800">🖨️ Print Selected Bills</button>'+(LOGGED_IN_STAFF ? '' : ' <button onclick="unfinalizeSelected()" class="bg-amber-600 text-white px-4 py-2 rounded-xl text-xs font-bold shadow hover:bg-amber-700 ml-2">↩ Unfinalize Selected</button>')+'</div>'+
     '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-center"><input type="checkbox" onclick="toggleSelectAllInvoices(this)"></th><th class="p-3 text-left">Invoice</th><th class="p-3 text-left">Date</th><th class="p-3 text-left">Booker</th><th class="p-3 text-left">Customer</th><th class="p-3 text-left">Area</th><th class="p-3 text-left">Type</th><th class="p-3 text-left">Amount</th><th class="p-3 text-center">Action</th></tr></thead><tbody>'+billRows+'</tbody></table></div>';
     
     setTimeout(()=>{ 
@@ -3488,6 +3635,8 @@ function editCust(id){
   document.getElementById('cPhone').value = c.phone || '';
   document.getElementById('cArea').value = c.area || '';
   document.getElementById('cNtn').value = c.ntn_cnic || '';
+  document.getElementById('cStn').value = c.stn || '';
+  document.getElementById('cCnic').value = c.cnic || '';
   document.getElementById('cPerson').value = c.contact_person || '';
   let rs = document.getElementById('cRoute');
   if(rs){
@@ -3510,7 +3659,7 @@ function editCust(id){
 
 function cancelCust(){
   EDIT_CUST_ID = null;
-  ['cName', 'cPhone', 'cArea', 'cNtn', 'cPerson'].forEach(i => { if(document.getElementById(i)) document.getElementById(i).value = ''; });
+  ['cName', 'cPhone', 'cArea', 'cNtn', 'cStn', 'cCnic', 'cPerson'].forEach(i => { if(document.getElementById(i)) document.getElementById(i).value = ''; });
   if(document.getElementById('cRegistered')) document.getElementById('cRegistered').value = 'false';
   let rs0 = document.getElementById('cRoute');
   if(rs0){
@@ -3558,10 +3707,13 @@ async function saveCustomer(){
   let ntnVal = (document.getElementById('cNtn').value || '').trim(), perVal = (document.getElementById('cPerson').value || '').trim();
   let oldC = EDIT_CUST_ID ? DATA.customers.find(x => String(x.id) === String(EDIT_CUST_ID)) : null;
   if(ntnVal || (oldC && oldC.ntn_cnic)) payload.ntn_cnic = ntnVal;
+  let stnVal = (document.getElementById('cStn').value || '').trim(), cnicVal = (document.getElementById('cCnic').value || '').trim();
+  if(stnVal || (oldC && oldC.stn)) payload.stn = stnVal;
+  if(cnicVal || (oldC && oldC.cnic)) payload.cnic = cnicVal;
   if(perVal || (oldC && oldC.contact_person)) payload.contact_person = perVal;
   let cres = EDIT_CUST_ID ? await supa.from('customers').update(payload).eq('id', EDIT_CUST_ID) : await supa.from('customers').insert([payload]);
   if(cres.error){
-    if(/ntn_cnic|contact_person/i.test(cres.error.message)) alert('NTN / Contact Person save karne ke liye pehle Supabase mein naya SQL (invoice_extras.sql) chalayein.');
+    if(/ntn_cnic|contact_person|\bstn\b|\bcnic\b/i.test(cres.error.message)) alert('NTN / STN / CNIC / Contact Person save karne ke liye pehle Supabase mein naya SQL (batch6.sql) chalayein.');
     else alert(cres.error.message);
     return;
   }
@@ -3584,7 +3736,12 @@ function editItem(id){
   document.getElementById('iSale').value = it.sale_price || it.sale_cost || 0;
   document.getElementById('iStock').value = it.current_stock || 0;
   document.getElementById('iCtn').value = it.ctn_pcs || '';
-  document.getElementById('iCompany').value = it.company || '';
+  let cs = document.getElementById('iCompany');
+  if(cs){
+    if(it.company && !Array.from(cs.options).some(o => o.value === it.company)) cs.add(new Option(it.company + ' (register nahi)', it.company));
+    cs.value = it.company || '';
+  }
+  document.getElementById('iTp').value = it.trade_price || 0;
   document.getElementById('itemTitle').innerText = 'Edit Item';
   document.getElementById('itemBtn').innerText = 'Update Item';
   document.getElementById('itemCancel').classList.remove('hidden');
@@ -3593,7 +3750,7 @@ function editItem(id){
 
 function cancelItem(){
   EDIT_ITEM_ID = null;
-  ['iName', 'iPur', 'iSale', 'iStock', 'iCat', 'iCtn', 'iCompany'].forEach(i => { if(document.getElementById(i)) document.getElementById(i).value = ''; });
+  ['iName', 'iPur', 'iSale', 'iTp', 'iStock', 'iCat', 'iCtn', 'iCompany'].forEach(i => { if(document.getElementById(i)) document.getElementById(i).value = ''; });
   document.getElementById('iComp').value = '';
   document.getElementById('itemTitle').innerText = 'Add Item';
   document.getElementById('itemBtn').innerText = 'Save Item';
@@ -3604,7 +3761,7 @@ async function saveItem(){
   let n = document.getElementById('iName').value;
   if(!n) return alert('Name');
   let uid = await getUserId();
-  let payload = { user_id: uid, name: n, company_id: document.getElementById('iComp').value || null, purchase_cost: Number(document.getElementById('iPur').value || 0), sale_price: Number(document.getElementById('iSale').value || 0), sale_cost: Number(document.getElementById('iSale').value || 0), current_stock: Number(document.getElementById('iStock').value || 0), ctn_pcs: Number(document.getElementById('iCtn').value || 0), company: (document.getElementById('iCompany').value || '').trim() };
+  let payload = { user_id: uid, name: n, company_id: document.getElementById('iComp').value || null, purchase_cost: Number(document.getElementById('iPur').value || 0), sale_price: Number(document.getElementById('iSale').value || 0), sale_cost: Number(document.getElementById('iSale').value || 0), current_stock: Number(document.getElementById('iStock').value || 0), ctn_pcs: Number(document.getElementById('iCtn').value || 0), company: (document.getElementById('iCompany').value || '').trim(), trade_price: Number(document.getElementById('iTp').value || 0) };
   if(EDIT_ITEM_ID){
     let { error } = await supa.from('items').update(payload).eq('id', EDIT_ITEM_ID);
     if(error){ alert(error.message); return; }
