@@ -1840,6 +1840,76 @@ async function delBrand(id){
   loadAll();
 }
 
+// ==================== FOCUS-SAFE RENDER (mobile keyboard fix) ====================
+// Search box mein likhte waqt page dobara banta hai; jo input focus mein ho usay wahin rehne dete hain
+// taake mobile ka keyboard band/khule nahi.
+function installViewMorph(v){
+  if(!v || v.__morph || typeof Element === 'undefined') return;
+  let desc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+  if(!desc || !desc.set) return;
+  v.__morph = true;
+  Object.defineProperty(v, 'innerHTML', {
+    configurable: true,
+    get(){ return desc.get.call(this); },
+    set(html){
+      let ae = document.activeElement;
+      if(ae && ae !== this && this.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA') && ae.id){
+        let tmp = document.createElement('div');
+        desc.set.call(tmp, html);
+        if(morphKeepFocused(this, tmp, ae)) return;
+      }
+      desc.set.call(this, html);
+    }
+  });
+}
+function morphKeepFocused(root, newRoot, ae){
+  let path = [], oldNodes = [], node = ae;
+  while(node && node !== root){
+    let p = node.parentNode;
+    if(!p) return false;
+    path.unshift(Array.prototype.indexOf.call(p.childNodes, node));
+    oldNodes.unshift(node);
+    node = p;
+  }
+  if(node !== root || !path.length) return false;
+  let cur = newRoot, last = null;
+  for(let k = 0; k < path.length; k++){
+    let n = cur.childNodes[path[k]];
+    if(!n || n.nodeName !== oldNodes[k].nodeName) return false;
+    cur = n; last = n;
+  }
+  if(!last || last.id !== ae.id) return false;
+  let oldP = root, newP = newRoot;
+  for(let k = 0; k < path.length; k++){
+    let idx = path[k];
+    let oldKids = Array.from(oldP.childNodes), newKids = Array.from(newP.childNodes);
+    let keepOld = oldKids[idx], keepNew = newKids[idx];
+    newKids.slice(0, idx).forEach(n => oldP.insertBefore(n, keepOld));
+    oldKids.slice(0, idx).forEach(n => oldP.removeChild(n));
+    oldKids.slice(idx + 1).forEach(n => oldP.removeChild(n));
+    newKids.slice(idx + 1).forEach(n => oldP.appendChild(n));
+    oldP = keepOld; newP = keepNew;
+  }
+  return true;
+}
+
+// ==================== BACK BUTTON: DOUBLE PRESS SE EXIT ====================
+(function installBackGuard(){
+  try {
+    if(typeof history === 'undefined' || typeof window === 'undefined' || window.__backGuard) return;
+    window.__backGuard = true;
+    let lastBack = 0;
+    history.pushState({ qnh: 1 }, '', location.href);
+    window.addEventListener('popstate', function(){
+      let now = Date.now();
+      if(now - lastBack < 2000){ history.back(); return; }
+      lastBack = now;
+      try { history.pushState({ qnh: 1 }, '', location.href); } catch(e){}
+      try { toast('Band karne ke liye dobara Back dabayein'); } catch(e){}
+    });
+  } catch(e){}
+})();
+
 function canAccessTab(id){
   if(!LOGGED_IN_STAFF) return true;
   if(id === 'staff_mgmt' || id === 'routes') return false;
@@ -2290,6 +2360,7 @@ function getLastPurchaseRate(itemId){
 function renderView(){
   let v=document.getElementById('viewArea');
   if(!v) return;
+  installViewMorph(v);
 
   if(LOGGED_IN_STAFF && !canAccessTab(curTab)){
     v.innerHTML = '<div class="card p-10 text-center"><div class="text-4xl mb-3">🔒</div><h3 class="font-bold text-lg mb-1">Access Nahi Hai</h3><p class="text-sm text-slate-500">Aap ke role ko koi tab assign nahi hua. Apne owner se rabta karein.</p></div>';
