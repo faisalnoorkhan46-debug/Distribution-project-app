@@ -1,6 +1,12 @@
 <!DOCTYPE html>
 <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>QNH ENTERPRISES - Distribution & Admin Panel</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#16a34a">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="QNH">
+<link rel="apple-touch-icon" href="icon-192.png">
 <script src="https://cdn.tailwindcss.com"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
@@ -573,7 +579,7 @@ async function importExcel(kind, input){
       let today = new Date().toISOString().split('T')[0];
       let ledger = [];
       r1.done.forEach((row, i) => {
-        let amt = list[i] ? list[i].open : 0;
+        let amt = (!isBooker() && list[i]) ? list[i].open : 0;
         if(row && amt) ledger.push({ user_id: uid, customer_id: row.id, date: today, type: 'opening', bill_no: 'OPENING', description: 'Opening Balance', debit: amt > 0 ? amt : 0, credit: amt < 0 ? -amt : 0 });
       });
       if(ledger.length){
@@ -1910,6 +1916,290 @@ function morphKeepFocused(root, newRoot, ae){
   } catch(e){}
 })();
 
+// ==================== OFFLINE BOOKING (Batch 7) ====================
+// Staff (Booker) ke liye: internet na ho to order phone mein save hota hai, internet aane par khud cloud par chala jata hai.
+let OFFLINE_MODE = false, OFFLINE_SYNCING = false, OFFLINE_DB = null, OFFLINE_SNAP_AT = 0, SNAP_TIMER = null, OFFLINE_WARNED = false;
+const OFFLINE_KEYS = ['customers', 'items', 'salesmen', 'staff', 'brands', 'routes', 'staff_roles'];
+
+function isNetErr(e){
+  let m = String((e && (e.message || e)) || '');
+  return /failed to fetch|networkerror|network request failed|load failed|timeout|timed out|err_internet|err_network|fetch failed|offline/i.test(m);
+}
+function withTimeout(p, ms){
+  return new Promise((res, rej) => {
+    let t = setTimeout(() => rej(new Error('timeout')), ms);
+    Promise.resolve(p).then(v => { clearTimeout(t); res(v); }, e => { clearTimeout(t); rej(e); });
+  });
+}
+function newUuid(){
+  if(typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { let r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16); });
+}
+function idbOpen(){
+  if(OFFLINE_DB) return OFFLINE_DB;
+  OFFLINE_DB = new Promise((resolve, reject) => {
+    let r = indexedDB.open('qnh_offline', 1);
+    r.onupgradeneeded = () => {
+      let db = r.result;
+      if(!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+      if(!db.objectStoreNames.contains('queue')) db.createObjectStore('queue', { keyPath: 'id' });
+    };
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+  return OFFLINE_DB;
+}
+async function idbTx(store, mode, fn){
+  let db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    let tx = db.transaction(store, mode);
+    let out = fn(tx.objectStore(store));
+    tx.oncomplete = () => resolve(out ? out.result : undefined);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+const idbGetKv = key => idbTx('kv', 'readonly', st => st.get(key));
+const idbSetKv = (key, val) => idbTx('kv', 'readwrite', st => st.put(val, key));
+const idbClearKv = () => idbTx('kv', 'readwrite', st => st.clear());
+const idbPutQ = rec => idbTx('queue', 'readwrite', st => st.put(rec));
+const idbDelQ = id => idbTx('queue', 'readwrite', st => st.delete(id));
+const idbAllQ = () => idbTx('queue', 'readonly', st => st.getAll()).then(a => (a || []).sort((x, y) => String(x.createdAt) < String(y.createdAt) ? -1 : 1));
+const clone = o => JSON.parse(JSON.stringify(o));
+
+async function saveOfflineProfile(uid){
+  if(!LOGGED_IN_STAFF) return;
+  try { await idbSetKv('profile', { uid: uid, staffRow: clone(LOGGED_IN_STAFF), staff_roles: clone(DATA.staff_roles), savedAt: Date.now() }); } catch(e){}
+}
+function scheduleSnapshot(){ clearTimeout(SNAP_TIMER); SNAP_TIMER = setTimeout(saveOfflineSnapshot, 1500); }
+async function saveOfflineSnapshot(){
+  if(!LOGGED_IN_STAFF || OFFLINE_MODE || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+  if(!DATA.items.length || !DATA.customers.length) return;
+  try {
+    let old = (await idbGetKv('snapshot')) || {};
+    let snap = { savedAt: Date.now(), INV_CFG: clone(INV_CFG) };
+    OFFLINE_KEYS.forEach(k => { snap[k] = (DATA[k] && DATA[k].length) ? clone(DATA[k]) : (old[k] || []); });
+    await idbSetKv('snapshot', snap);
+    let prof = await idbGetKv('profile');
+    if(prof){ prof.staffRow = clone(LOGGED_IN_STAFF); prof.staff_roles = clone(DATA.staff_roles); await idbSetKv('profile', prof); }
+  } catch(e){}
+}
+
+async function bootOffline(){
+  let prof, snap;
+  try { prof = await idbGetKv('profile'); snap = await idbGetKv('snapshot'); } catch(e){ return false; }
+  if(!prof || !prof.staffRow || !snap) return false;
+  OFFLINE_MODE = true;
+  LOGGED_IN_STAFF = prof.staffRow;
+  CURRENT_USER_ROLE = 'staff';
+  AUTH_UID = prof.uid;
+  APP_READY_UID = prof.uid;
+  Object.keys(DATA).forEach(k => { DATA[k] = []; });
+  DATA.staff_roles = prof.staff_roles || [];
+  OFFLINE_KEYS.forEach(k => { if(Array.isArray(snap[k])) DATA[k] = snap[k]; });
+  if(snap.INV_CFG){ INV_CFG = Object.assign({}, DEFAULT_INV_CFG, snap.INV_CFG); INV_CFG_LOADED = true; }
+  OFFLINE_SNAP_AT = snap.savedAt || 0;
+  refreshStaffTabs();
+  TABS = TABS.filter(t => t.id === 'sale');
+  if(!TABS.length){ OFFLINE_MODE = false; LOGGED_IN_STAFF = null; APP_READY_UID = null; return false; }
+  curTab = 'sale';
+  renderMainLayout();
+  renderView();
+  renderOfflineUi();
+  return true;
+}
+async function leaveOfflineMode(){
+  if(!OFFLINE_MODE) return;
+  if(typeof navigator !== 'undefined' && navigator.onLine === false) return alert('Abhi internet nahi hai.');
+  let session = null;
+  try { let r = await withTimeout(supa.auth.getSession(), 10000); session = r && r.data && r.data.session; } catch(e){}
+  OFFLINE_MODE = false;
+  LOGGED_IN_STAFF = null;
+  APP_READY_UID = null;
+  if(!session){
+    alert('Sync ke liye dobara login karein. Aap ke offline orders phone mein mehfooz hain.');
+    renderWelcomeScreen();
+    renderOfflineUi();
+    return;
+  }
+  await checkUserPermissions(session.user);
+  renderOfflineUi();
+}
+
+function buildOrderPayload(uid, salesmanId, totals){
+  let items = SALE_ITEMS.map(i => { let c = Object.assign({}, i); delete c.sd; return c; });
+  return {
+    user_id: uid, customer_id: totals.custId, salesman_id: salesmanId,
+    total_amount: totals.grandTotal, bill_type: totals.billType, items: JSON.stringify(items),
+    sub_total: totals.subTotal, discount: totals.discountAmount, discount_type: totals.discountType, discount_value: totals.discountValue,
+    gst_amount: totals.gstAmount, add_tax_amount: totals.addTaxAmount, nonreg_tax_amount: totals.nonRegTaxAmount,
+    gst_rate: totals.billType === 'tax' ? Number(document.getElementById('gstRate')?.value || 0) : 0,
+    add_tax_rate: totals.billType === 'tax' ? Number(document.getElementById('addTaxRate')?.value || 0) : 0,
+    nonreg_rate: totals.nonRegTaxAmount > 0 ? Number(document.getElementById('nonRegTaxRate')?.value || 0) : 0,
+    is_finalized: false
+  };
+}
+async function queueOfflineOrder(salesmanId, totals, uuid){
+  let uid = await getUserId();
+  let cust = DATA.customers.find(c => String(c.id) === String(totals.custId));
+  let counter = ((await idbGetKv('offlineCounter')) || 0) + 1;
+  await idbSetKv('offlineCounter', counter);
+  let createdAt = new Date().toISOString();
+  let payload = buildOrderPayload(uid, salesmanId, totals);
+  payload.created_at = createdAt;
+  let rec = { id: uuid || newUuid(), tempNo: 'OFF-' + counter, uid: uid, createdAt: createdAt, customerName: cust ? cust.name : '-', total: totals.grandTotal, status: 'pending', tries: 0, lastError: '', payload: payload };
+  await idbPutQ(rec);
+  alert('📴 Order phone mein save ho gaya (' + rec.tempNo + ').\nInternet aate hi ye khud cloud par chala jayega, asli invoice number tab lagega.');
+  SALE_ITEMS = [];
+  EDIT_BILL_ID = null;
+  SALE_DISC = { type: 'amount', val: '' };
+  SALE_AS_ORDER = false;
+  renderOfflineUi();
+  openTab('sale');
+  return rec;
+}
+
+async function syncOfflineQueue(manual){
+  if(OFFLINE_SYNCING || OFFLINE_MODE || !LOGGED_IN_STAFF) return { done: 0, left: 0 };
+  if(typeof navigator !== 'undefined' && navigator.onLine === false){ if(manual) alert('Internet nahi hai.'); return { done: 0, left: 0 }; }
+  let q;
+  try { q = await idbAllQ(); } catch(e){ return { done: 0, left: 0 }; }
+  q = q.filter(r => manual || r.status !== 'failed');
+  if(!q.length){ renderOfflineUi(); return { done: 0, left: 0 }; }
+  OFFLINE_SYNCING = true;
+  let done = 0, failed = 0, stopped = false;
+  try {
+    let sess = null;
+    try { let r = await withTimeout(supa.auth.getSession(), 10000); sess = r && r.data && r.data.session; } catch(e){}
+    if(!sess){ if(manual) alert('Sync ke liye dobara login karein.'); return { done: 0, left: q.length }; }
+    for(let rec of q){
+      try {
+        let ex = await withTimeout(supa.from('bills').select('id').eq('client_uuid', rec.id).maybeSingle(), 15000);
+        if(ex.error){
+          if(isNetErr(ex.error)){ stopped = true; break; }
+          if(/client_uuid/i.test(ex.error.message)){ if(!OFFLINE_WARNED){ OFFLINE_WARNED = true; alert('Pehle Supabase mein naya SQL (batch7.sql) chalayein, phir sync hoga.'); } stopped = true; break; }
+        }
+        if(ex.data){ await idbDelQ(rec.id); done++; continue; }
+        let inv = await withTimeout(getNextInvoiceNumber(rec.payload.bill_type), 15000);
+        let p = Object.assign({}, rec.payload, { invoice_no: inv, client_uuid: rec.id, user_id: rec.uid });
+        let res = await withTimeout(supa.from('bills').insert([p]), 20000);
+        if(res.error && TAX_EXTRA_RE.test(res.error.message)){ TAX_EXTRA_KEYS.forEach(k => { delete p[k]; }); res = await withTimeout(supa.from('bills').insert([p]), 20000); }
+        if(res.error){
+          if(isNetErr(res.error)){ stopped = true; break; }
+          let dup = res.error.code === '23505' && /client_uuid/i.test((res.error.message || '') + (res.error.details || ''));
+          if(!dup){
+            rec.status = 'failed'; rec.tries = (rec.tries || 0) + 1; rec.lastError = res.error.message;
+            await idbPutQ(rec); failed++;
+            continue;
+          }
+        }
+        await idbDelQ(rec.id); done++;
+      } catch(e){
+        if(isNetErr(e)){ stopped = true; break; }
+        rec.status = 'failed'; rec.tries = (rec.tries || 0) + 1; rec.lastError = String((e && e.message) || e);
+        try { await idbPutQ(rec); } catch(e2){}
+        failed++;
+      }
+    }
+  } finally { OFFLINE_SYNCING = false; }
+  if(done){ toast('✅ ' + done + ' order sync ho gaye'); try { await loadAll(); } catch(e){} }
+  if(failed && manual) alert(failed + ' order sync nahi ho sake. "Sync baqi" mein wajah dekhein.');
+  renderOfflineUi();
+  return { done: done, failed: failed, stopped: stopped };
+}
+
+function renderOfflineUi(){
+  if(typeof document === 'undefined') return;
+  let el = document.getElementById('offlinePill');
+  if(!LOGGED_IN_STAFF){ if(el) el.remove(); return; }
+  if(!el){
+    el = document.createElement('div');
+    el.id = 'offlinePill';
+    el.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:9999;display:flex;flex-wrap:wrap;gap:6px;align-items:center;font:600 12px system-ui,sans-serif;max-width:calc(100vw - 20px)';
+    document.body.appendChild(el);
+  }
+  idbAllQ().catch(() => []).then(q => {
+    let offline = OFFLINE_MODE || (typeof navigator !== 'undefined' && navigator.onLine === false);
+    let h = '';
+    let pill = 'padding:9px 13px;border-radius:999px;color:#fff;border:0;box-shadow:0 2px 8px rgba(0,0,0,.25);font:inherit;';
+    if(offline){
+      let t = OFFLINE_SNAP_AT ? new Date(OFFLINE_SNAP_AT).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+      h += '<span style="' + pill + 'background:#b45309">📴 Offline — order phone mein save honge' + (t ? ' (data: ' + t + ')' : '') + '</span>';
+    }
+    if(OFFLINE_MODE && typeof navigator !== 'undefined' && navigator.onLine){
+      h += '<button onclick="leaveOfflineMode()" style="' + pill + 'background:#15803d;cursor:pointer">🔄 Online ho jayein</button>';
+    }
+    if(q.length){
+      h += '<button onclick="openOfflinePanel()" style="' + pill + 'background:#1d4ed8;cursor:pointer">🕒 Sync baqi: ' + q.length + '</button>';
+    }
+    el.innerHTML = h;
+    el.style.display = h ? 'flex' : 'none';
+  });
+}
+async function openOfflinePanel(){
+  let q = [];
+  try { q = await idbAllQ(); } catch(e){}
+  let old = document.getElementById('offlinePanel'); if(old) old.remove();
+  let ov = document.createElement('div');
+  ov.id = 'offlinePanel';
+  ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:10000;display:flex;align-items:center;justify-content:center;padding:14px';
+  let rows = q.map(r => {
+    let failed = r.status === 'failed';
+    return '<div style="border:1px solid #e2e8f0;border-radius:12px;padding:10px;margin-bottom:8px;' + (failed ? 'background:#fef2f2' : '') + '">' +
+      '<div style="display:flex;justify-content:space-between;gap:8px"><b>' + esc(r.tempNo) + ' — ' + esc(r.customerName) + '</b><b>Rs ' + Math.round(r.total || 0).toLocaleString() + '</b></div>' +
+      '<div style="font-size:11px;color:#64748b">' + esc(new Date(r.createdAt).toLocaleString()) + '</div>' +
+      (failed ? '<div style="font-size:11px;color:#b91c1c;margin-top:4px">❌ ' + esc(r.lastError || 'Sync nahi hua') + '</div>' : '') +
+      '<div style="margin-top:6px;display:flex;gap:6px">' +
+        (failed ? '<button onclick="retryOfflineOrder(\'' + r.id + '\')" style="padding:5px 10px;border-radius:8px;background:#1d4ed8;color:#fff;font-size:12px">Retry</button>' : '') +
+        '<button onclick="deleteOfflineOrder(\'' + r.id + '\')" style="padding:5px 10px;border-radius:8px;background:#dc2626;color:#fff;font-size:12px">Delete</button>' +
+      '</div></div>';
+  }).join('') || '<div style="text-align:center;color:#64748b;padding:18px">Koi order baqi nahi ✅</div>';
+  ov.innerHTML = '<div style="background:#fff;border-radius:16px;max-width:460px;width:100%;max-height:85vh;overflow:auto;padding:16px">' +
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><b style="font-size:16px">Sync baqi orders</b><button onclick="closeOfflinePanel()" style="font-size:20px">✕</button></div>' +
+    rows +
+    '<button onclick="syncFromPanel()" style="width:100%;margin-top:6px;padding:10px;border-radius:12px;background:#15803d;color:#fff;font-weight:700">🔄 Sync Now</button></div>';
+  document.body.appendChild(ov);
+}
+function closeOfflinePanel(){ let p = document.getElementById('offlinePanel'); if(p) p.remove(); }
+async function syncFromPanel(){ await syncOfflineQueue(true); await openOfflinePanel(); }
+async function retryOfflineOrder(id){
+  let q = await idbAllQ(); let r = q.find(x => x.id === id);
+  if(r){ r.status = 'pending'; r.lastError = ''; await idbPutQ(r); }
+  await syncFromPanel();
+}
+async function deleteOfflineOrder(id){
+  if(!confirm('Ye offline order hamesha ke liye delete ho jayega. Theek hai?')) return;
+  await idbDelQ(id);
+  renderOfflineUi();
+  await openOfflinePanel();
+}
+
+loadAll = (function(orig){
+  return async function(){
+    if(OFFLINE_MODE){ try { renderView(); } catch(e){} return; }
+    let r = await orig.apply(this, arguments);
+    if(LOGGED_IN_STAFF){ scheduleSnapshot(); syncOfflineQueue(false); renderOfflineUi(); }
+    return r;
+  };
+})(loadAll);
+
+(function installOfflineListeners(){
+  try {
+    if(typeof window === 'undefined' || window.__offlineListeners) return;
+    window.__offlineListeners = true;
+    window.addEventListener('online', () => {
+      renderOfflineUi();
+      if(OFFLINE_MODE){ if(!SALE_ITEMS.length) leaveOfflineMode(); }
+      else syncOfflineQueue(false);
+    });
+    window.addEventListener('offline', () => renderOfflineUi());
+    if(typeof document !== 'undefined') document.addEventListener('visibilitychange', () => {
+      if(document.visibilityState === 'visible' && !OFFLINE_MODE && LOGGED_IN_STAFF) syncOfflineQueue(false);
+    });
+    setInterval(() => { if(!OFFLINE_MODE && LOGGED_IN_STAFF) syncOfflineQueue(false); }, 60000);
+  } catch(e){}
+})();
+
 function canAccessTab(id){
   if(!LOGGED_IN_STAFF) return true;
   if(id === 'staff_mgmt' || id === 'routes') return false;
@@ -1951,16 +2241,22 @@ async function initAuth(){
     loadAll();
     return;
   }
-  let { data: { session } } = await supa.auth.getSession();
-  if(!session){
-    renderWelcomeScreen();
-  } else {
-    await checkUserPermissions(session.user);
+  let bootedOffline = false;
+  if(typeof navigator !== 'undefined' && navigator.onLine === false) bootedOffline = await bootOffline();
+  if(!bootedOffline){
+    let { data: { session } } = await supa.auth.getSession();
+    if(!session){
+      if(typeof navigator !== 'undefined' && navigator.onLine === false && await bootOffline()) bootedOffline = true;
+      else renderWelcomeScreen();
+    } else {
+      await checkUserPermissions(session.user);
+    }
   }
 
   supa.auth.onAuthStateChange(async (event, session) => {
     if(event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED' || event === 'INITIAL_SESSION') return;
     if(!session){
+      if(OFFLINE_MODE) return;
       APP_READY_UID = null;
       stopRealtime();
       renderWelcomeScreen();
@@ -2084,18 +2380,26 @@ async function checkUserPermissions(user){
   AUTH_UID = user.id;
 
   // Kya ye staff member hai? (staff ka asli Supabase login hota hai)
-  let { data: staffRow } = await supa.from('staff').select('*').eq('auth_user_id', user.id).maybeSingle();
+  let staffRes = await withTimeout(supa.from('staff').select('*').eq('auth_user_id', user.id).maybeSingle(), 12000).catch(e => ({ data: null, error: { message: String((e && e.message) || e) } }));
+  if(staffRes.error && isNetErr(staffRes.error)){
+    if(await bootOffline()) return;
+    renderPendingScreen('Internet ya server se rabta nahi ho raha. Internet check karke dobara koshish karein.');
+    return;
+  }
+  let staffRow = staffRes.data;
   if(staffRow){
     LOGGED_IN_STAFF = staffRow;
     CURRENT_USER_ROLE = 'staff';
     curTab = 'dash';
     DATA.staff_roles = await safeLoad('staff_roles');
     if(DATA.staff_roles.length === 0){
+      if(typeof navigator !== 'undefined' && navigator.onLine === false && await bootOffline()) return;
       renderPendingScreen("Aap ke owner ka account active nahi hai, ya aap ka role set nahi hua. Apne owner se rabta karein.");
       return;
     }
     refreshStaffTabs();
     APP_READY_UID = user.id;
+    saveOfflineProfile(user.id);
     renderMainLayout();
     loadAll();
     return;
@@ -2170,6 +2474,15 @@ async function handleLogin(){
 
 async function handleLogout(){
   if(!confirm('Kya aap system se logout karna chahte hain?')) return;
+  if(LOGGED_IN_STAFF){
+    let qn = (await idbAllQ().catch(() => [])).length;
+    if(qn){
+      if(OFFLINE_MODE || (typeof navigator !== 'undefined' && navigator.onLine === false)) return alert(qn + ' order sync baqi hain. Internet par sync hone ke baad logout karein.');
+      await syncOfflineQueue(true);
+      qn = (await idbAllQ().catch(() => [])).length;
+      if(qn) return alert(qn + ' order sync nahi ho sake. Pehle "Sync baqi" mein unhein theek karein ya delete karein, phir logout karein.');
+    }
+  }
   LOGGED_IN_STAFF = null;
   CURRENT_USER_ROLE = 'user';
   AUTH_UID = null;
@@ -2179,8 +2492,11 @@ async function handleLogout(){
   Object.keys(DATA).forEach(k => { DATA[k] = []; });
   SALE_ITEMS = []; PURCHASE_ITEMS = []; EDIT_BILL_ID = null; EDIT_STAFF_ID = null;
   TABS = USER_TABS; curTab = 'dash';
-  await supa.auth.signOut();
+  try { await supa.auth.signOut(); } catch(e){}
+  try { await idbClearKv(); } catch(e){}
+  OFFLINE_MODE = false;
   renderWelcomeScreen();
+  renderOfflineUi();
 }
 
 function renderMainLayout(){
@@ -2564,13 +2880,13 @@ function renderView(){
     v.innerHTML='<div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">'+
       '<div class="card p-5 border-l-4 border-green-500"><div class="text-[11px] text-slate-500 uppercase">Total Sale (Net)</div><div class="text-2xl font-bold">Rs '+total.toLocaleString()+'</div>'+(retTotal ? '<div class="text-[11px] mt-1 text-orange-600 font-semibold">↩ Returns: Rs '+Math.round(retTotal).toLocaleString()+'</div>' : '')+'</div>'+
       '<div class="card p-5 border-l-4 border-blue-500"><div class="text-[11px] text-slate-500">Today Sale</div><div class="text-2xl font-bold">Rs '+today.toLocaleString()+'</div>'+(pendCount ? '<div class="text-[11px] mt-1 text-amber-600 font-semibold">⏳ '+pendCount+' order pending</div>' : '')+'</div>'+
-      '<div class="card p-5 border-l-4 border-amber-500"><div class="text-[11px] text-slate-500 uppercase">Total Customer Balance</div><div class="text-2xl font-bold text-red-600">Rs '+totalCustRecv.toLocaleString()+'</div><div class="text-[11px] text-slate-600 mt-1">👥 <b>'+owingCount+'</b> customers par baqi (kul '+DATA.customers.length+')</div></div>'+
+      (isBooker() ? '' : '<div class="card p-5 border-l-4 border-amber-500"><div class="text-[11px] text-slate-500 uppercase">Total Customer Balance</div><div class="text-2xl font-bold text-red-600">Rs '+totalCustRecv.toLocaleString()+'</div><div class="text-[11px] text-slate-600 mt-1">👥 <b>'+owingCount+'</b> customers par baqi (kul '+DATA.customers.length+')</div></div>')+
       '<div class="card p-5 border-l-4 border-purple-500"><div class="text-[11px]">Vendors / Banks</div><div class="text-2xl font-bold">'+DATA.companies.length+' / '+DATA.banks.length+'</div></div>'+
     '</div>'+
-    '<div class="card p-5 mb-6"><h3 class="font-bold mb-3">Payment Collections Summary</h3><div class="grid grid-cols-2 md:grid-cols-5 gap-3">'+
+    (isBooker() ? '' : '<div class="card p-5 mb-6"><h3 class="font-bold mb-3">Payment Collections Summary</h3><div class="grid grid-cols-2 md:grid-cols-5 gap-3">'+
       '<div class="bg-slate-50 p-3 rounded-xl border"><div class="text-xs text-slate-500">Cash / General</div><div class="text-lg font-bold text-green-600">Rs '+modeTotals.Cash.toLocaleString()+'</div></div>'+
       '<div class="bg-slate-50 p-3 rounded-xl border"><div class="text-xs text-slate-500">Bank / Wallets</div><div class="text-lg font-bold text-blue-600">Rs '+(modeTotals.Bank + modeTotals.EasyPaisa + modeTotals.JazzCash + modeTotals.Others).toLocaleString()+'</div></div>'+
-    '</div></div>'+
+    '</div></div>')+
     '<div class="grid lg:grid-cols-3 gap-4">'+
       '<div class="card p-5 lg:col-span-2"><h3 class="font-bold mb-3">Recent Bills</h3><div class="space-y-2">'+billsList+'</div></div>'+
       '<div class="card p-5"><h3 class="font-bold mb-3">Top Vendors</h3>'+vendorsList+'</div>'+
@@ -2814,7 +3130,7 @@ function renderView(){
       let bTypeBadge = (c.default_bill_type === 'tax') ? '<span class="px-2 py-1 rounded text-xs font-bold bg-purple-100 text-purple-700 ml-1">Tax Invoice (GST:'+(c.gst_rate||18)+'%)</span>' : '<span class="px-2 py-1 rounded text-xs font-bold bg-slate-100 text-slate-700 ml-1">Simple Bill</span>';
       let bal = getCustBal(c.id);
       let cls = bal >= 0 ? 'text-red-600' : 'text-green-600';
-      return '<tr class="border-b"><td class="p-3 font-semibold">'+c.name+'<div class="text-xs text-slate-400">'+(c.phone||'-')+'</div></td><td class="p-3">'+(c.area||'-')+'</td>'+custRouteCell(c)+'<td class="p-3">'+regBadge+' '+bTypeBadge+'</td><td class="p-3 font-bold '+cls+'">Rs '+Math.abs(bal).toLocaleString()+'</td><td class="p-3 flex gap-1"><button onclick="openCustLedger(\''+c.id+'\')" class="px-2.5 py-1 bg-green-600 text-white rounded text-xs">Ledger</button><button onclick="editCust(\''+c.id+'\')" class="px-2 py-1 bg-blue-600 text-white rounded text-xs">✏️</button><button onclick="delCust(\''+c.id+'\')" class="px-2 py-1 bg-red-500 text-white rounded text-xs">X</button></td></tr>';
+      return '<tr class="border-b"><td class="p-3 font-semibold">'+c.name+'<div class="text-xs text-slate-400">'+(c.phone||'-')+'</div></td><td class="p-3">'+(c.area||'-')+'</td>'+custRouteCell(c)+'<td class="p-3">'+regBadge+' '+bTypeBadge+'</td>'+(isBooker() ? '' : '<td class="p-3 font-bold '+cls+'">Rs '+Math.abs(bal).toLocaleString()+'</td>')+'<td class="p-3 flex gap-1">'+(isBooker() ? '' : '<button onclick="openCustLedger(\''+c.id+'\')" class="px-2.5 py-1 bg-green-600 text-white rounded text-xs">Ledger</button>')+'<button onclick="editCust(\''+c.id+'\')" class="px-2 py-1 bg-blue-600 text-white rounded text-xs">✏️</button><button onclick="delCust(\''+c.id+'\')" class="px-2 py-1 bg-red-500 text-white rounded text-xs">X</button></td></tr>';
     }).join('');
 
     v.innerHTML='<div class="card p-5 mb-6"><h3 id="custTitle" class="font-bold mb-3">Add Customer</h3>'+
@@ -2841,7 +3157,7 @@ function renderView(){
     '</div>'+
     buildImportCard('customers','Customers')+
     '<div class="card p-5 mb-6 flex flex-wrap gap-3"><input id="custSearchInput" class="input flex-1 min-w-[200px]" placeholder="🔍 Search Customer by Name, Phone, or Area..." value="'+CUST_SEARCH+'" oninput="CUST_SEARCH=this.value; renderView();">'+(isBooker() ? '' : custRouteFilterHtml())+'</div>'+
-    '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Customer</th><th class="p-3">Area</th><th class="p-3">Route</th><th class="p-3">Status & Default Bill</th><th class="p-3">Balance</th><th class="p-3 text-left">Action</th></tr></thead><tbody>'+custRows+'</tbody></table></div>';
+    '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Customer</th><th class="p-3">Area</th><th class="p-3">Route</th><th class="p-3">Status & Default Bill</th>'+(isBooker() ? '' : '<th class="p-3">Balance</th>')+'<th class="p-3 text-left">Action</th></tr></thead><tbody>'+custRows+'</tbody></table></div>';
     setTimeout(()=>{ let el = document.getElementById('custSearchInput'); if(el){ el.focus(); el.selectionStart = el.selectionEnd = el.value.length; } }, 50);
     return;
   }
@@ -3567,9 +3883,12 @@ async function saveFinalBill(){
 async function saveFinalBillInner(salesmanId, totals){
   let oldBill = EDIT_BILL_ID ? DATA.bills.find(b => String(b.id) === String(EDIT_BILL_ID)) : null;
   let invNo;
+  let clientUuid = (!oldBill && LOGGED_IN_STAFF) ? newUuid() : null;
+  if(clientUuid && (OFFLINE_MODE || (typeof navigator !== 'undefined' && navigator.onLine === false))) return await queueOfflineOrder(salesmanId, totals, clientUuid);
   try {
     invNo = oldBill ? oldBill.invoice_no : await getNextInvoiceNumber(totals.billType);
   } catch(e) {
+    if(clientUuid && isNetErr(e)) return await queueOfflineOrder(salesmanId, totals, clientUuid);
     alert('Invoice number nahi ban saka: ' + e.message);
     return;
   }
@@ -3589,9 +3908,12 @@ async function saveFinalBillInner(salesmanId, totals){
     nonreg_rate: totals.nonRegTaxAmount > 0 ? Number(document.getElementById('nonRegTaxRate')?.value || 0) : 0
   };
   if(!oldBill) payload.is_finalized = !pendingNow;
+  if(clientUuid) payload.client_uuid = clientUuid;
 
   let doSave = () => oldBill ? supa.from('bills').update(payload).eq('id', EDIT_BILL_ID) : supa.from('bills').insert([payload]);
   let res = await doSave();
+  if(res.error && clientUuid && /client_uuid/i.test(res.error.message)){ delete payload.client_uuid; res = await doSave(); }
+  if(res.error && clientUuid && isNetErr(res.error)) return await queueOfflineOrder(salesmanId, totals, clientUuid);
   if(res.error && TAX_EXTRA_RE.test(res.error.message)){
     TAX_EXTRA_KEYS.forEach(k => { delete payload[k]; });
     res = await doSave();
@@ -3853,6 +4175,7 @@ async function delItem(id){
   loadAll();
 }
 
+if('serviceWorker' in navigator && /^https?:/.test(location.protocol)) window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
 initAuth();
 setInterval(() => { document.querySelectorAll('a[href*="netlify"]').forEach(e => e.remove()); }, 1000);
 </script>
