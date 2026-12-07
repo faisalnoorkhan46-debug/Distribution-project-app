@@ -741,6 +741,7 @@ function renderOrdersView(v){
   let isOwner = !LOGGED_IN_STAFF;
   let q = ORD_SEARCH.toLowerCase();
   let list = pendBills().filter(b => {
+    if(isBooker() && !isMyOrder(b)) return false;
     if(!q) return true;
     let c = DATA.customers.find(x => String(x.id) === String(b.customer_id));
     let s = findSalesman(b.salesman_id);
@@ -760,7 +761,7 @@ function renderOrdersView(v){
       '<td class="p-3 text-xs text-slate-600">' + names + '</td>' +
       '<td class="p-3 font-bold">Rs ' + Number(b.total_amount || 0).toLocaleString() + '</td>' +
       remarksCell(b) + '<td class="p-3"><div class="flex gap-1 justify-center"><button onclick="viewInvoice(\'' + b.id + '\')" class="px-2 py-1 bg-slate-700 text-white rounded-lg text-xs">👁 View</button><button onclick="printInvoice(\'' + b.id + '\')" class="px-2 py-1 bg-green-600 text-white rounded-lg text-xs">🖨️</button>' +
-        (isOwner ? '<button onclick="editBill(\'' + b.id + '\')" class="px-2 py-1 bg-blue-600 text-white rounded-lg text-xs">✏️ Edit</button><button onclick="cancelOrder(\'' + b.id + '\')" class="px-2 py-1 bg-red-500 text-white rounded-lg text-xs">✕</button>' : '') +
+        (canEditOrder(b) ? '<button onclick="editBill(\'' + b.id + '\')" class="px-2 py-1 bg-blue-600 text-white rounded-lg text-xs">✏️ Edit</button><button onclick="cancelOrder(\'' + b.id + '\')" class="px-2 py-1 bg-red-500 text-white rounded-lg text-xs">✕</button>' : '') +
       '</div></td></tr>';
   }).join('') || '<tr><td colspan="' + (isOwner ? 9 : 8) + '" class="p-8 text-center text-slate-400">Koi pending order nahi hai</td></tr>';
 
@@ -771,7 +772,7 @@ function renderOrdersView(v){
     '</div>' +
     '<div class="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3 mb-4">' +
       (isOwner ? '⏳ Ye woh orders hain jin ki supply abhi nahi hui. Jab maal supply ho jaye to us order ke saath tick karein aur <b>Finalize</b> dabayein. Tab wo <b>Sales History</b> mein chala jayega, stock kam hoga aur customer ke hisab mein lag jayega.'
-               : '⏳ Ye aap ke orders hain jin ki supply abhi nahi hui. Owner supply ke baad inhein finalize karega.') +
+               : '⏳ Ye sirf aap ke orders hain jin ki supply abhi nahi hui. Jab tak owner finalize na kare, aap inhein <b>Edit</b> ya <b>✕ Delete</b> kar sakte hain.') +
     '</div>' +
     '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr>' +
       (isOwner ? '<th class="p-3 text-center"><input type="checkbox" onclick="toggleSelectAllOrders(this)"></th>' : '') +
@@ -779,9 +780,10 @@ function renderOrdersView(v){
     '</tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 async function cancelOrder(id){
-  if(LOGGED_IN_STAFF) return;
+  if(LOGGED_IN_STAFF && !isBooker()) return;
   let b = DATA.bills.find(x => String(x.id) === String(id));
   if(!b || isFinal(b)) return;
+  if(isBooker() && !isMyOrder(b)) return;
   if(!confirm('Order ' + b.invoice_no + ' cancel (delete) karna chahte hain? Ye wapas nahi aayega.')) return;
   let { error } = await supa.from('bills').delete().eq('id', id).eq('is_finalized', false);
   if(error){ alert('Error: ' + error.message); return; }
@@ -2200,6 +2202,32 @@ loadAll = (function(orig){
   } catch(e){}
 })();
 
+// ==================== BOOKER ORDERS + AAJ KE PENDING (Batch 7B) ====================
+function isMyOrder(b){
+  if(!b) return false;
+  if(!('created_by_uid' in b)) return true;   // purana data / SQL abhi nahi chali
+  return String(b.created_by_uid) === String(AUTH_UID);
+}
+function canEditOrder(b){ return !LOGGED_IN_STAFF || (isBooker() && isMyOrder(b)); }
+async function updatePendTodayBox(){
+  let el = document.getElementById('pendTodayBox');
+  if(!el) return;
+  if(!canAccessTab('orders')){ el.classList.add('hidden'); return; }
+  let today = new Date().toDateString(), sum = 0, n = 0;
+  if(!OFFLINE_MODE){
+    pendBills().forEach(b => {
+      if(isBooker() && !isMyOrder(b)) return;
+      let d = parseTs(b.created_at);
+      if(!isNaN(d) && d.toDateString() === today){ sum += Number(b.total_amount || 0); n++; }
+    });
+  }
+  let q = [];
+  try { q = await idbAllQ(); } catch(e){}
+  q.forEach(r => { let d = new Date(r.createdAt); if(!isNaN(d) && d.toDateString() === today){ sum += Number(r.total || 0); n++; } });
+  el.textContent = '🕒 Aaj ke pending: Rs ' + Math.round(sum).toLocaleString() + ' (' + n + ')';
+  el.classList.remove('hidden');
+}
+
 function canAccessTab(id){
   if(!LOGGED_IN_STAFF) return true;
   if(id === 'staff_mgmt' || id === 'routes') return false;
@@ -2514,7 +2542,8 @@ function renderMainLayout(){
       <main class="flex-1 p-3 md:p-7 overflow-auto w-full">
         <header class="flex justify-between items-center mb-6">
           <div class="flex items-center gap-3"><button onclick="toggleMobileMenu()" class="md:hidden w-10 h-10 bg-white border rounded-xl">☰</button><h1 id="pageTitle" class="text-2xl font-bold">Dashboard</h1></div>
-          <div class="flex items-center gap-4">
+          <div class="flex items-center gap-2 md:gap-4 flex-wrap justify-end">
+            <span id="pendTodayBox" onclick="if(canAccessTab('orders')) openTab('orders')" title="Aaj ke pending orders ki total value" class="hidden text-[11px] md:text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300 rounded-xl px-2.5 py-1.5 cursor-pointer"></span>
             <span id="headerUser" class="text-sm font-semibold text-slate-700">${headerTitle}</span>
             <button onclick="handleLogout()" class="bg-slate-900 text-white px-4 py-2 rounded-xl text-xs font-bold hover:bg-slate-800">Log out</button>
           </div>
@@ -2677,6 +2706,7 @@ function renderView(){
   let v=document.getElementById('viewArea');
   if(!v) return;
   installViewMorph(v);
+  updatePendTodayBox();
 
   if(LOGGED_IN_STAFF && !canAccessTab(curTab)){
     v.innerHTML = '<div class="card p-10 text-center"><div class="text-4xl mb-3">🔒</div><h3 class="font-bold text-lg mb-1">Access Nahi Hai</h3><p class="text-sm text-slate-500">Aap ke role ko koi tab assign nahi hua. Apne owner se rabta karein.</p></div>';
