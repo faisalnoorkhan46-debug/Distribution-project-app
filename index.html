@@ -39,12 +39,12 @@ const supa = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: { persistSession: false }
 });
 
-let DATA={customers:[],items:[],bills:[],companies:[],ledgers:[],cust_ledgers:[],banks:[],purchases:[],salesmen:[],all_users:[], audit_logs:[], staff:[], staff_roles:[], invoice_formats:[], bill_returns:[], routes:[], brands:[]};
+let DATA={customers:[],items:[],bills:[],companies:[],ledgers:[],cust_ledgers:[],banks:[],purchases:[],salesmen:[],all_users:[], audit_logs:[], staff:[], staff_roles:[], invoice_formats:[], bill_returns:[], routes:[], brands:[], report_access:[], client_reports_all:[]};
 let CUR_CUSTOMER=null, CUR_COMPANY=null, SALE_ITEMS=[], PURCHASE_ITEMS=[], EDIT_ITEM_ID=null, EDIT_COMP_ID=null, EDIT_CUST_ID=null, EDIT_BILL_ID=null, EDIT_BANK_ID=null, EDIT_SALESMAN_ID=null, EDIT_STAFF_ID=null;
 let HIST_FILTERS = { inv: '', date: '', cust: '', type: '', booker: '' };
 let CUST_SEARCH = '', ITEM_SEARCH = '', COMP_SEARCH = '', SALESMAN_SEARCH = '', ACCOUNTS_SEARCH = '', STAFF_SEARCH = '', LAST_FOCUSED_HIST_ID = 'histInv';
 let SELECTED_SALESMAN_ID = '';
-let CUST_ROUTE_FILTER = '', EDIT_ROUTE_ID = null, EDIT_BRAND_ID = null;
+let CUST_ROUTE_FILTER = '', EDIT_ROUTE_ID = null, EDIT_BRAND_ID = null, REPORT_ACCESS_OK = false, CLIENT_REPORTS_OK = false, REPORTS_SEARCH = '';
 let CURRENT_USER_ROLE = 'user';
 let LOGGED_IN_STAFF = null;
 
@@ -52,6 +52,7 @@ let ADMIN_TABS=[
   {id:'admin_dash',label:'Dashboard',icon:'📊'},
   {id:'admin_accounts',label:'Accounts',icon:'👥'},
   {id:'admin_formats',label:'Invoice Formats',icon:'🧾'},
+  {id:'admin_reports',label:'Reports',icon:'📑'},
   {id:'admin_plans',label:'Subscription Plans',icon:'💳'},
   {id:'admin_settings',label:'Settings',icon:'⚙️'},
   {id:'admin_audit',label:'Audit Log',icon:'🕒'}
@@ -2298,6 +2299,68 @@ function openSearchPicker(sel, title){
   inp.focus();
 }
 
+// ==================== REPORTS KA ACCESS (Batch 8) ====================
+const REPORT_CATALOG = [
+  { key: 'item_invoice',     icon: '📦', short: 'Item Report',   title: 'Invoice-wise Item Report (Ctn / Pcs)', desc: 'Selected invoices ka item-wise total: kitne Ctn aur kitne Pcs.', fn: 'pdfItemReport()' },
+  { key: 'customer_sale',    icon: '👥', short: 'Customer Sale', title: 'Customer-wise Sale Report',            desc: 'Har customer ki kul sale, invoices aur pieces.', fn: 'pdfCustomerSale()' },
+  { key: 'bank_collections', icon: '🏦', short: 'Bank',          title: 'Bank & Wallet Collections',            desc: 'Har bank / wallet mein kitni wasooli hui.', fn: 'pdfBankReport()' },
+  { key: 'price_list',       icon: '💰', short: 'Price List',    title: 'Price List (Company-wise)',            desc: 'Company ke hisab se items ki Trade Price aur Sale Rate ki list.', fn: 'pdfPriceList()' },
+  { key: 'summary',          icon: '📊', short: 'Summary',       title: 'System Summary Report',                desc: 'Poore system ka khulasa: sale, balances, customers, items.', fn: 'pdfSummaryReport()' }
+];
+function reportAllowed(key){
+  if(CURRENT_USER_ROLE === 'super_admin') return true;
+  if(!REPORT_ACCESS_OK) return true;   // SQL (batch8.sql) abhi nahi chali: purani tarah sab dikhao
+  return DATA.report_access.includes(key);
+}
+function reportTilesHtml(tile){
+  let list = REPORT_CATALOG.filter(r => reportAllowed(r.key));
+  if(!list.length) return '<div class="card p-8 text-center text-slate-500 md:col-span-2">📑 Abhi aap ke account par koi report enable nahi hai.<div class="text-xs mt-1">Report shuru karwane ke liye admin se rabta karein.</div></div>';
+  return list.map(r => tile(r.icon, r.title, r.desc, r.fn)).join('');
+}
+function clientHasReport(uid, key){
+  return DATA.client_reports_all.some(r => String(r.user_id) === String(uid) && r.report_key === key);
+}
+function renderAdminReportsView(v){
+  let clients = DATA.all_users.filter(u => (u.role || 'user') !== 'super_admin');
+  let q = String(REPORTS_SEARCH || '').toLowerCase();
+  let shown = clients.filter(u => !q || String(u.email || '').toLowerCase().includes(q) || String(u.company_name || '').toLowerCase().includes(q));
+  let count = key => clients.filter(u => clientHasReport(u.id, key)).length;
+  let lib = REPORT_CATALOG.map(r => '<div class="card p-4"><div class="text-2xl">' + r.icon + '</div><div class="font-bold text-sm mt-1">' + esc(r.title) + '</div><div class="text-[11px] text-slate-500 mt-1">' + esc(r.desc) + '</div><div class="text-[11px] font-bold text-green-700 mt-2">' + count(r.key) + ' / ' + clients.length + ' clients ke paas</div></div>').join('');
+  let head = '<th class="p-3 text-left">Client</th>' + REPORT_CATALOG.map(r => '<th class="p-3 text-center" title="' + esc(r.title) + '"><div>' + r.icon + '</div><div class="text-[10px] font-normal whitespace-nowrap">' + esc(r.short) + '</div></th>').join('') + '<th class="p-3 text-center">Jaldi</th>';
+  let rows = shown.map(u => {
+    let cells = REPORT_CATALOG.map(r => '<td class="p-3 text-center"><input type="checkbox" class="w-5 h-5 cursor-pointer" ' + (clientHasReport(u.id, r.key) ? 'checked ' : '') + 'onchange="toggleClientReport(\'' + u.id + '\', \'' + r.key + '\', this.checked)"></td>').join('');
+    return '<tr class="border-b hover:bg-slate-50"><td class="p-3 font-semibold">' + esc(u.company_name || u.email) + '<div class="text-xs text-slate-400">' + esc(u.email) + '</div></td>' + cells +
+      '<td class="p-3 text-center whitespace-nowrap"><button onclick="setClientReports(\'' + u.id + '\', true)" class="px-2 py-1 bg-green-600 text-white rounded text-[11px] font-bold">Sab</button> <button onclick="setClientReports(\'' + u.id + '\', false)" class="px-2 py-1 bg-slate-500 text-white rounded text-[11px] font-bold">Koi nahi</button></td></tr>';
+  }).join('') || '<tr><td colspan="' + (REPORT_CATALOG.length + 2) + '" class="p-8 text-center text-slate-400">Koi client nahi mila</td></tr>';
+  v.innerHTML = '<div class="mb-6"><h2 class="text-xl font-bold text-slate-800">Reports</h2><p class="text-xs text-slate-500">Yahan sab reports hain. Jis client ko jo report deni ho uske saamne tick karein, us ke Reports mein sirf wohi nazar aayengi.</p></div>' +
+    (CLIENT_REPORTS_OK ? '' : '<div class="card p-4 mb-6 bg-amber-50 border border-amber-300 text-amber-900 text-sm">⚠️ Pehle Supabase mein <b>batch8.sql</b> chalayein, phir ye tick save honge.</div>') +
+    '<div class="grid sm:grid-cols-2 lg:grid-cols-5 gap-4 mb-6">' + lib + '</div>' +
+    '<div class="card p-5 mb-4"><input id="reportsSearchInput" class="input" placeholder="🔍 Client dhoondein (email ya company)..." value="' + esc(REPORTS_SEARCH) + '" oninput="REPORTS_SEARCH=this.value; renderView();"></div>' +
+    '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr>' + head + '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
+    '<div class="text-[11px] text-slate-500 mt-3">Tabdeeli client ko apni app dobara kholne ya refresh karne par nazar aayegi.</div>';
+}
+async function toggleClientReport(uid, key, on){
+  if(!CLIENT_REPORTS_OK){ alert('Pehle Supabase mein batch8.sql chalayein.'); renderView(); return; }
+  let r = on ? await supa.from('client_reports').upsert([{ user_id: uid, report_key: key }], { onConflict: 'user_id,report_key' })
+             : await supa.from('client_reports').delete().eq('user_id', uid).eq('report_key', key);
+  if(r.error){ alert('Save nahi hua: ' + r.error.message); renderView(); return; }
+  DATA.client_reports_all = DATA.client_reports_all.filter(x => !(String(x.user_id) === String(uid) && x.report_key === key));
+  if(on) DATA.client_reports_all.push({ user_id: uid, report_key: key });
+  renderView();
+}
+async function setClientReports(uid, on){
+  if(!CLIENT_REPORTS_OK){ alert('Pehle Supabase mein batch8.sql chalayein.'); return; }
+  let d = await supa.from('client_reports').delete().eq('user_id', uid);
+  if(d.error) return alert('Save nahi hua: ' + d.error.message);
+  DATA.client_reports_all = DATA.client_reports_all.filter(x => String(x.user_id) !== String(uid));
+  if(on){
+    let i = await supa.from('client_reports').insert(REPORT_CATALOG.map(r => ({ user_id: uid, report_key: r.key })));
+    if(i.error){ alert('Save nahi hua: ' + i.error.message); renderView(); return; }
+    REPORT_CATALOG.forEach(r => DATA.client_reports_all.push({ user_id: uid, report_key: r.key }));
+  }
+  renderView();
+}
+
 function canAccessTab(id){
   if(!LOGGED_IN_STAFF) return true;
   if(id === 'staff_mgmt' || id === 'routes') return false;
@@ -2707,6 +2770,11 @@ async function loadAll(){
   DATA.staff = await safeLoad('staff');
   DATA.routes = await safeLoad('routes');
   DATA.brands = await safeLoad('brands');
+  if(CURRENT_USER_ROLE !== 'super_admin'){
+    let ra = await supa.from('client_reports').select('report_key').eq('user_id', await getUserId());
+    if(ra.error){ if(/does not exist|schema cache|could not find/i.test(ra.error.message || '')) REPORT_ACCESS_OK = false; }
+    else { REPORT_ACCESS_OK = true; DATA.report_access = (ra.data || []).map(r => r.report_key); }
+  }
   if(LOGGED_IN_STAFF){
     let me = DATA.staff.find(x => String(x.id) === String(LOGGED_IN_STAFF.id));
     if(me){ LOGGED_IN_STAFF.default_route_id = me.default_route_id; LOGGED_IN_STAFF.all_routes_access = me.all_routes_access; }
@@ -2720,6 +2788,9 @@ async function loadAll(){
     let fr = await supa.from('invoice_formats').select('*').order('created_at', { ascending: true });
     INV_FORMATS_OK = !fr.error;
     DATA.invoice_formats = fr.error ? [] : (fr.data || []);
+    let cr = await supa.from('client_reports').select('*');
+    CLIENT_REPORTS_OK = !cr.error;
+    DATA.client_reports_all = cr.error ? [] : (cr.data || []);
   } else if(!INV_CFG_LOADED){
     await loadInvoiceFormat();
     renderBrand();
@@ -2894,6 +2965,7 @@ function renderView(){
     }
 
     if(curTab === 'admin_formats'){ renderFormatsView(v); return; }
+    if(curTab === 'admin_reports'){ renderAdminReportsView(v); return; }
 
     if(curTab === 'admin_plans'){
       v.innerHTML = `
@@ -3092,19 +3164,15 @@ function renderView(){
       '<div class="card p-4"><div class="flex flex-wrap items-end gap-3">' +
         '<div><label class="text-xs font-semibold text-slate-500">From Date</label><input type="date" class="input mt-1" value="' + REP.from + '" onchange="setRep(\'from\', this.value)"></div>' +
         '<div><label class="text-xs font-semibold text-slate-500">To Date</label><input type="date" class="input mt-1" value="' + REP.to + '" onchange="setRep(\'to\', this.value)"></div>' +
-        '<div class="min-w-[200px]"><label class="text-xs font-semibold text-slate-500">Customer (Item Report ke liye)</label><select class="input mt-1" data-search="Customer chunein" data-allow-empty onchange="setRep(\'cust\', this.value)">' + custOpts + '</select></div>' + priceListControlsHtml() +
+        (reportAllowed('item_invoice') ? '<div class="min-w-[200px]"><label class="text-xs font-semibold text-slate-500">Customer (Item Report ke liye)</label><select class="input mt-1" data-search="Customer chunein" data-allow-empty onchange="setRep(\'cust\', this.value)">' + custOpts + '</select></div>' : '') + (reportAllowed('price_list') ? priceListControlsHtml() : '') +
         '<button onclick="clearRepFilters()" class="border px-4 py-2.5 rounded-xl text-sm">Clear Filters</button>' +
       '</div>' +
-      '<details class="mt-3"><summary class="text-xs font-bold text-slate-600 cursor-pointer">Khaas invoices select karein (optional) - Item Report ke liye</summary>' +
+      (reportAllowed('item_invoice') ? '<details class="mt-3"><summary class="text-xs font-bold text-slate-600 cursor-pointer">Khaas invoices select karein (optional) - Item Report ke liye</summary>' +
         '<div class="flex gap-2 my-2"><button onclick="repSelectAll(true)" class="border px-3 py-1 rounded-lg text-xs">Select All</button><button onclick="repSelectAll(false)" class="border px-3 py-1 rounded-lg text-xs">Clear</button></div>' +
         '<div class="border rounded-xl max-h-56 overflow-auto bg-white">' + invRows + '</div>' +
-        '<div class="text-[11px] text-slate-500 mt-1">Koi select na ho to filter ki sab invoices count hongi.</div></details></div>' +
+        '<div class="text-[11px] text-slate-500 mt-1">Koi select na ho to filter ki sab invoices count hongi.</div></details>' : '') + '</div>' +
       '<div class="grid md:grid-cols-2 gap-4">' +
-        tile('📦', 'Invoice-wise Item Report (Ctn / Pcs)', 'Selected invoices ka item-wise total: kitne Ctn aur kitne Pcs.', 'pdfItemReport()') +
-        tile('👥', 'Customer-wise Sale Report', 'Har customer ki kul sale, invoices aur pieces.', 'pdfCustomerSale()') +
-        tile('🏦', 'Bank & Wallet Collections', 'Har bank / wallet mein kitni wasooli hui.', 'pdfBankReport()') +
-        tile('💰', 'Price List (Company-wise)', 'Company ke hisab se items ki Trade Price aur Sale Rate ki list.', 'pdfPriceList()') +
-        tile('📊', 'System Summary Report', 'Poore system ka khulasa: sale, balances, customers, items.', 'pdfSummaryReport()') +
+        reportTilesHtml(tile) +
       '</div></div>';
     return;
   }
