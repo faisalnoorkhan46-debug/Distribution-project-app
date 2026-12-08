@@ -257,7 +257,7 @@ function buildInvoiceItemReport(){
   }).join('') || '<div class="p-4 text-center text-slate-400 text-sm">Koi invoice nahi mila</div>';
   return '<div class="card p-5"><h3 class="font-bold text-lg mb-1">Invoice-wise Item Report (Ctn / Pcs)</h3>' +
     '<div class="text-[11px] text-slate-500 mb-3">Invoices select karein, phir "Show Item-wise Qty" dabayein. Koi select na ho to filter ki sab invoices count hongi.</div>' +
-    '<div class="grid md:grid-cols-3 gap-3 mb-3"><select class="input" onchange="setRep(\'cust\', this.value)">' + custOpts + '</select>' +
+    '<div class="grid md:grid-cols-3 gap-3 mb-3"><select class="input" data-search="Customer chunein" data-allow-empty onchange="setRep(\'cust\', this.value)">' + custOpts + '</select>' +
     '<div class="flex gap-2 md:col-span-2"><button onclick="repSelectAll(true)" class="border px-4 rounded-xl text-sm">Select All</button><button onclick="repSelectAll(false)" class="border px-4 rounded-xl text-sm">Clear</button><button onclick="runItemReport()" class="btn-green flex-1">Show Item-wise Qty</button><button onclick="pdfItemReport()" class="bg-slate-900 text-white px-4 rounded-xl text-sm font-bold">📄 PDF</button></div></div>' +
     '<div class="border rounded-xl max-h-64 overflow-auto bg-white">' + rows + '</div>' +
     (REP.showItems ? buildItemQtyTable(list) : '') + '</div>';
@@ -1428,12 +1428,11 @@ function renderReturnsView(v){
   let bills = returnableBills();
   let dl = bills.map(b => {
     let c = DATA.customers.find(x => String(x.id) === String(b.customer_id));
-    return '<option value="' + esc(b.invoice_no) + '">' + esc((c ? c.name : '-') + (c && c.area ? ' — ' + c.area : '') + ' | Rs ' + Math.round(Number(b.total_amount || 0)).toLocaleString() + ' | ' + billDateStr(b)) + '</option>';
+    return '<option value="' + esc(b.invoice_no) + '"' + (String(b.invoice_no) === String(RET.invNo) ? ' selected' : '') + '>' + esc(b.invoice_no + ' — ' + (c ? c.name : '-') + (c && c.area ? ' — ' + c.area : '') + ' | Rs ' + Math.round(Number(b.total_amount || 0)).toLocaleString() + ' | ' + billDateStr(b)) + '</option>';
   }).join('');
   let picker = '<div class="card p-5 mb-6"><h3 class="font-bold mb-3">Naya Return</h3>' +
-    '<label class="text-[11px] font-bold text-slate-500">Invoice Number (likh kar dhoondein ya list se chunein)</label>' +
-    '<input id="retInv" list="retInvList" data-nocap class="input mt-1 mb-1" placeholder="Jaise INV-5922 ya customer ka naam..." value="' + esc(RET.invNo) + '" onchange="retPick(this.value)">' +
-    '<datalist id="retInvList">' + dl + '</datalist>' +
+    '<label class="text-[11px] font-bold text-slate-500">Invoice (tap karke invoice number ya customer ka naam likh kar dhoondein)</label>' +
+    '<select id="retInv" data-search="Invoice chunein" data-allow-empty class="input mt-1 mb-1" onchange="retPick(this.value)"><option value="">— Invoice chunein —</option>' + dl + '</select>' +
     '<div class="text-[11px] text-slate-400">Sirf finalized invoices dikhti hain jin par kuch return baqi ho.</div>';
 
   let body = '';
@@ -1736,7 +1735,7 @@ async function delRoute(id){
 
 // ==================== BATCH 6 HELPERS ====================
 function brandSelectHtml(){
-  return '<select id="iCompany" class="input"><option value="">Select Company</option>' +
+  return '<select id="iCompany" data-search="Company chunein" class="input"><option value="">Select Company</option>' +
     DATA.brands.map(b => '<option value="' + esc(b.name) + '">' + esc(b.name) + '</option>').join('') + '</select>';
 }
 function priceCompanyNames(){
@@ -1746,7 +1745,7 @@ function priceCompanyNames(){
   return Object.values(m).sort((a, b) => a.localeCompare(b));
 }
 function priceListControlsHtml(){
-  return '<div class="min-w-[180px]"><label class="text-xs font-semibold text-slate-500">Company (Price List ke liye)</label><select class="input mt-1" onchange="setRep(\'comp\', this.value)"><option value="">Sab Companies</option>' +
+  return '<div class="min-w-[180px]"><label class="text-xs font-semibold text-slate-500">Company (Price List ke liye)</label><select class="input mt-1" data-search="Company chunein" data-allow-empty onchange="setRep(\'comp\', this.value)"><option value="">Sab Companies</option>' +
     priceCompanyNames().map(n => '<option value="' + esc(n) + '"' + (REP.comp === n ? ' selected' : '') + '>' + esc(n) + '</option>').join('') + '</select></div>' +
     (LOGGED_IN_STAFF ? '' : '<label class="flex items-center gap-1 text-xs pb-2.5 cursor-pointer"><input type="checkbox" ' + (REP.pcost ? 'checked ' : '') + 'onchange="setRep(\'pcost\', this.checked)"> Purchase rate bhi</label>');
 }
@@ -1864,9 +1863,10 @@ function installViewMorph(v){
       if(ae && ae !== this && this.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA') && ae.id){
         let tmp = document.createElement('div');
         desc.set.call(tmp, html);
-        if(morphKeepFocused(this, tmp, ae)) return;
+        if(morphKeepFocused(this, tmp, ae)){ enhanceAllSearchSelects(this); return; }
       }
       desc.set.call(this, html);
+      enhanceAllSearchSelects(this);
     }
   });
 }
@@ -1909,6 +1909,8 @@ function morphKeepFocused(root, newRoot, ae){
     let lastBack = 0;
     history.pushState({ qnh: 1 }, '', location.href);
     window.addEventListener('popstate', function(){
+      let sp = document.getElementById('searchPicker');
+      if(sp){ sp.remove(); try { history.pushState({ qnh: 1 }, '', location.href); } catch(e){} return; }
       let now = Date.now();
       if(now - lastBack < 2000){ history.back(); return; }
       lastBack = now;
@@ -2226,6 +2228,74 @@ async function updatePendTodayBox(){
   q.forEach(r => { let d = new Date(r.createdAt); if(!isNaN(d) && d.toDateString() === today){ sum += Number(r.total || 0); n++; } });
   el.textContent = '🕒 Aaj ke pending: Rs ' + Math.round(sum).toLocaleString() + ' (' + n + ')';
   el.classList.remove('hidden');
+}
+
+// ==================== SEARCH PICKER (mobile par search wali dropdown) ====================
+function closeSearchPicker(){ let p = document.getElementById('searchPicker'); if(p) p.remove(); }
+function enhanceAllSearchSelects(root){
+  try {
+    if(!root || !root.querySelectorAll) return;
+    root.querySelectorAll('select[data-search]').forEach(sel => {
+      if(!sel.disabled) enhanceSearchSelect(sel, sel.getAttribute('data-search') || 'Chunein');
+    });
+  } catch(e){}
+}
+function enhanceSearchSelect(idOrEl, title){
+  let sel = (typeof idOrEl === 'string') ? document.getElementById(idOrEl) : idOrEl;
+  if(!sel || sel.__ss || !sel.parentNode) return;
+  sel.__ss = true;
+  let wrap = document.createElement('div');
+  wrap.style.position = 'relative';
+  sel.parentNode.insertBefore(wrap, sel);
+  wrap.appendChild(sel);
+  sel.style.pointerEvents = 'none';
+  sel.tabIndex = -1;
+  let btn = document.createElement('button');
+  btn.type = 'button';
+  btn.setAttribute('aria-label', title);
+  btn.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;background:transparent;border:0;cursor:pointer;z-index:1';
+  btn.onclick = () => openSearchPicker(sel, title);
+  wrap.appendChild(btn);
+}
+function openSearchPicker(sel, title){
+  closeSearchPicker();
+  let allowEmpty = sel.hasAttribute('data-allow-empty');
+  let opts = Array.from(sel.options).filter(o => o.value !== '' || allowEmpty).map(o => ({ v: o.value, t: o.text }));
+  let wide = window.innerWidth >= 640;
+  let ov = document.createElement('div');
+  ov.id = 'searchPicker';
+  ov.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:10001;background:rgba(0,0,0,.5);display:flex;align-items:' + (wide ? 'center' : 'stretch') + ';justify-content:center;';
+  ov.innerHTML = '<div style="background:#fff;display:flex;flex-direction:column;width:100%;max-width:560px;' + (wide ? 'height:80vh;border-radius:16px;overflow:hidden;' : 'height:100%;') + '">' +
+    '<div style="display:flex;gap:8px;align-items:center;padding:10px 12px;border-bottom:1px solid #e2e8f0;background:#f8fafc"><b style="flex:1;font-size:15px">' + esc(title) + '</b><button type="button" id="spClose" style="font-size:22px;padding:2px 10px">✕</button></div>' +
+    '<div style="padding:10px 12px"><input id="spInput" type="search" autocomplete="off" placeholder="🔍 Naam likh kar search karein..." style="width:100%;padding:12px;border:2px solid #16a34a;border-radius:12px;font-size:16px"></div>' +
+    '<div id="spList" style="flex:1;overflow:auto;padding:0 12px 14px"></div></div>';
+  document.body.appendChild(ov);
+  let inp = document.getElementById('spInput'), list = document.getElementById('spList');
+  let extra = v => {
+    if(sel.id !== 'saleItem') return '';
+    try { let st = getAvailableStock(v); return '<span style="display:block;color:#64748b;font-size:12px">Stock: ' + Math.round(Number(st) || 0) + ' Pcs</span>'; } catch(e){ return ''; }
+  };
+  let current = [];
+  let draw = q => {
+    let terms = String(q || '').toLowerCase().split(/\s+/).filter(Boolean);
+    current = opts.filter(o => { let t = o.t.toLowerCase(); return terms.every(x => t.includes(x)); });
+    let shown = current.slice(0, 80);
+    list.innerHTML = shown.map(o => '<button type="button" data-v="' + esc(o.v) + '" style="display:block;width:100%;text-align:left;padding:13px 10px;border-bottom:1px solid #f1f5f9;font-size:15px;' + (o.v === sel.value ? 'background:#dcfce7;font-weight:700;' : '') + '">' + esc(o.t) + extra(o.v) + '</button>').join('') ||
+      '<div style="padding:22px;text-align:center;color:#64748b">Kuch nahi mila</div>';
+    if(current.length > shown.length) list.innerHTML += '<div style="padding:10px;text-align:center;color:#64748b;font-size:12px">' + (current.length - shown.length) + ' aur hain, search chhota karein</div>';
+  };
+  let pick = v => {
+    sel.value = v;
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    closeSearchPicker();
+  };
+  list.onclick = e => { let b = e.target.closest ? e.target.closest('button[data-v]') : null; if(b) pick(b.getAttribute('data-v')); };
+  inp.oninput = () => draw(inp.value);
+  inp.onkeydown = e => { if(e.key === 'Enter' && current.length){ e.preventDefault(); pick(current[0].v); } if(e.key === 'Escape') closeSearchPicker(); };
+  document.getElementById('spClose').onclick = closeSearchPicker;
+  ov.onclick = e => { if(e.target === ov) closeSearchPicker(); };
+  draw('');
+  inp.focus();
 }
 
 function canAccessTab(id){
@@ -3022,7 +3092,7 @@ function renderView(){
       '<div class="card p-4"><div class="flex flex-wrap items-end gap-3">' +
         '<div><label class="text-xs font-semibold text-slate-500">From Date</label><input type="date" class="input mt-1" value="' + REP.from + '" onchange="setRep(\'from\', this.value)"></div>' +
         '<div><label class="text-xs font-semibold text-slate-500">To Date</label><input type="date" class="input mt-1" value="' + REP.to + '" onchange="setRep(\'to\', this.value)"></div>' +
-        '<div class="min-w-[200px]"><label class="text-xs font-semibold text-slate-500">Customer (Item Report ke liye)</label><select class="input mt-1" onchange="setRep(\'cust\', this.value)">' + custOpts + '</select></div>' + priceListControlsHtml() +
+        '<div class="min-w-[200px]"><label class="text-xs font-semibold text-slate-500">Customer (Item Report ke liye)</label><select class="input mt-1" data-search="Customer chunein" data-allow-empty onchange="setRep(\'cust\', this.value)">' + custOpts + '</select></div>' + priceListControlsHtml() +
         '<button onclick="clearRepFilters()" class="border px-4 py-2.5 rounded-xl text-sm">Clear Filters</button>' +
       '</div>' +
       '<details class="mt-3"><summary class="text-xs font-bold text-slate-600 cursor-pointer">Khaas invoices select karein (optional) - Item Report ke liye</summary>' +
@@ -3063,10 +3133,10 @@ function renderView(){
     v.innerHTML='<div class="grid md:grid-cols-3 gap-6">'+
       '<div class="card p-5 md:col-span-1 space-y-4">'+
         '<h3 class="font-bold text-lg border-b pb-2">New Purchase Bill (Maal Khareedna)</h3>'+
-        '<div><label class="text-xs font-semibold text-slate-500">Select Vendor *</label><select id="purchaseVendor" class="input mt-1"><option value="">Select Vendor</option>'+compOptions+'</select></div>'+
+        '<div><label class="text-xs font-semibold text-slate-500">Select Vendor *</label><select id="purchaseVendor" data-search="Vendor chunein" class="input mt-1"><option value="">Select Vendor</option>'+compOptions+'</select></div>'+
         '<div><label class="text-xs font-semibold text-slate-500">Purchase Date *</label><input id="purchaseDate" type="date" class="input mt-1" value="'+new Date().toISOString().split('T')[0]+'"></div>'+
         '<div class="border-t pt-4 space-y-3">'+
-          '<div><label class="text-xs font-semibold text-slate-500">Select Item *</label><select id="purchaseItem" onchange="onPurchaseItemChange()" class="input mt-1"><option value="">Select Item</option>'+itemOptions+'</select><div id="purchaseItemInfo" class="text-xs mt-1.5"></div></div>'+
+          '<div><label class="text-xs font-semibold text-slate-500">Select Item *</label><select id="purchaseItem" data-search="Item chunein" onchange="onPurchaseItemChange()" class="input mt-1"><option value="">Select Item</option>'+itemOptions+'</select><div id="purchaseItemInfo" class="text-xs mt-1.5"></div></div>'+
           '<div class="grid grid-cols-3 gap-2">'+
             '<div><label class="text-xs font-semibold text-slate-500">Rate / Pcs (Rs)</label><input id="purchaseRate" type="number" class="input mt-1" placeholder="0"></div>'+
             '<div><label class="text-xs font-semibold text-slate-500">Ctn</label><input id="purchaseCtn" type="number" min="0" class="input mt-1" placeholder="0" oninput="updatePurchaseQtyTotal()"></div>'+
@@ -3140,7 +3210,7 @@ function renderView(){
       return '<tr class="border-b"><td class="p-3 font-semibold">'+it.name+'<div class="text-[10px] text-slate-500">Last Pur Cost: Rs '+lastPur+'</div></td><td class="p-3 text-xs font-semibold">'+esc(it.company||'-')+'</td><td class="p-3 text-xs">'+(comp?.name||'-')+'</td><td class="p-3 font-bold">Rs '+(it.sale_price||it.sale_cost||0)+'</td><td class="p-3 text-xs">Rs '+(it.trade_price||0)+'</td><td class="p-3 text-xs">'+fmtCtnPcs(it.current_stock, it.ctn_pcs)+'</td><td class="p-3 flex gap-1"><button onclick="editItem(\''+it.id+'\')" class="px-2 py-1 bg-blue-600 text-white rounded text-xs">✏️</button><button onclick="delItem(\''+it.id+'\')" class="px-2 py-1 bg-red-500 text-white rounded text-xs">X</button></td></tr>';
     }).join('');
 
-    v.innerHTML='<div class="card p-5 mb-6"><h3 id="itemTitle" class="font-bold mb-3">Add Item</h3><div class="grid md:grid-cols-3 gap-3"><input id="iName" class="input" placeholder="Item Name *"><select id="iComp" class="input"><option value="">Select Vendor</option>'+compOptions+'</select>'+brandSelectHtml()+'<input id="iCat" class="input" placeholder="Category"><input id="iPur" type="number" class="input" placeholder="Purchase Rate (per Pcs)"><input id="iSale" type="number" class="input" placeholder="Sale Rate (per Pcs) *"><input id="iTp" type="number" class="input" placeholder="Trade Price (TP) per Pcs"><input id="iStock" type="number" class="input" placeholder="Stock (Pcs)"><input id="iCtn" type="number" min="0" class="input" placeholder="Ctn Size (1 Ctn = kitne Pcs)"></div><div class="flex gap-2 mt-4"><button id="itemBtn" onclick="saveItem()" class="btn-green flex-1">Save Item</button><button id="itemCancel" onclick="cancelItem()" class="hidden border px-5 rounded-xl">Cancel</button></div></div>'+
+    v.innerHTML='<div class="card p-5 mb-6"><h3 id="itemTitle" class="font-bold mb-3">Add Item</h3><div class="grid md:grid-cols-3 gap-3"><input id="iName" class="input" placeholder="Item Name *"><select id="iComp" data-search="Vendor chunein" class="input"><option value="">Select Vendor</option>'+compOptions+'</select>'+brandSelectHtml()+'<input id="iCat" class="input" placeholder="Category"><input id="iPur" type="number" class="input" placeholder="Purchase Rate (per Pcs)"><input id="iSale" type="number" class="input" placeholder="Sale Rate (per Pcs) *"><input id="iTp" type="number" class="input" placeholder="Trade Price (TP) per Pcs"><input id="iStock" type="number" class="input" placeholder="Stock (Pcs)"><input id="iCtn" type="number" min="0" class="input" placeholder="Ctn Size (1 Ctn = kitne Pcs)"></div><div class="flex gap-2 mt-4"><button id="itemBtn" onclick="saveItem()" class="btn-green flex-1">Save Item</button><button id="itemCancel" onclick="cancelItem()" class="hidden border px-5 rounded-xl">Cancel</button></div></div>'+
     buildImportCard('items','Items')+
     '<div class="card p-5 mb-6"><input id="itemSearchInput" class="input" placeholder="🔍 Search Item by Name, Vendor, or Category..." value="'+ITEM_SEARCH+'" oninput="ITEM_SEARCH=this.value; renderView();"></div>'+
     '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Item</th><th class="p-3">Company</th><th class="p-3">Vendor</th><th class="p-3">Sale / Pcs</th><th class="p-3">TP / Pcs</th><th class="p-3">Stock</th><th class="p-3">Action</th></tr></thead><tbody>'+itemRows+'</tbody></table></div>';
@@ -3380,6 +3450,8 @@ function renderView(){
       '</div>'+
     '</div>';
     restoreSaleDisc();
+    enhanceSearchSelect('saleCust', 'Customer chunein');
+    enhanceSearchSelect('saleItem', 'Item chunein');
     setTimeout(()=>{
       if(!SELECTED_SALESMAN_ID && LOGGED_IN_STAFF) SELECTED_SALESMAN_ID = String(LOGGED_IN_STAFF.id);
       if(SELECTED_SALESMAN_ID && document.getElementById('saleSalesman')){
