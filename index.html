@@ -44,7 +44,7 @@ let CUR_CUSTOMER=null, CUR_COMPANY=null, SALE_ITEMS=[], PURCHASE_ITEMS=[], EDIT_
 let HIST_FILTERS = { inv: '', date: '', cust: '', type: '', booker: '' };
 let CUST_SEARCH = '', ITEM_SEARCH = '', COMP_SEARCH = '', SALESMAN_SEARCH = '', ACCOUNTS_SEARCH = '', STAFF_SEARCH = '', LAST_FOCUSED_HIST_ID = 'histInv';
 let SELECTED_SALESMAN_ID = '';
-let CUST_ROUTE_FILTER = '', EDIT_ROUTE_ID = null, EDIT_BRAND_ID = null, REPORT_ACCESS_OK = false, CLIENT_REPORTS_OK = false, REPORTS_SEARCH = '';
+let CUST_ROUTE_FILTER = '', EDIT_ROUTE_ID = null, EDIT_BRAND_ID = null, REPORT_ACCESS_OK = false, CLIENT_REPORTS_OK = false, REPORTS_SEARCH = '', CUST_EXTRAS = {}, CUST_EXTRAS_LOADING = {};
 let CURRENT_USER_ROLE = 'user';
 let LOGGED_IN_STAFF = null;
 
@@ -579,9 +579,10 @@ async function importExcel(kind, input){
       if(r1.error) return alert('Upload beech mein ruk gaya (' + r1.done.length + ' customers add hue): ' + r1.error.message);
       let today = new Date().toISOString().split('T')[0];
       let ledger = [];
+      let obN = nextNumFor('OB-');
       r1.done.forEach((row, i) => {
         let amt = (!isBooker() && list[i]) ? list[i].open : 0;
-        if(row && amt) ledger.push({ user_id: uid, customer_id: row.id, date: today, type: 'opening', bill_no: 'OPENING', description: 'Opening Balance', debit: amt > 0 ? amt : 0, credit: amt < 0 ? -amt : 0 });
+        if(row && amt) ledger.push({ user_id: uid, customer_id: row.id, date: today, type: 'opening', bill_no: amt > 0 ? padNo('OB-', obN++) : 'OPENING', description: 'Opening Balance', debit: amt > 0 ? amt : 0, credit: amt < 0 ? -amt : 0 });
       });
       if(ledger.length){
         let lr = await insertChunks('customer_ledger', ledger);
@@ -2361,6 +2362,108 @@ async function setClientReports(uid, on){
   renderView();
 }
 
+// ==================== BILL-WISE HISAB (Batch 9 / Hissa 0) ====================
+function nextNumFor(prefix){
+  let max = 0, re = new RegExp('^' + prefix + '(\\d+)$');
+  DATA.cust_ledgers.forEach(l => { let m = re.exec(String(l.bill_no || '')); if(m) max = Math.max(max, Number(m[1])); });
+  return max + 1;
+}
+const padNo = (p, n) => p + String(n).padStart(4, '0');
+const r2 = n => Math.round(Number(n || 0) * 100) / 100;
+
+async function loadCustExtras(custId){
+  let rr = await supa.from('bill_returns').select('invoice_no,total_amount,status').eq('customer_id', custId);
+  let aa = await supa.from('invoice_adjustments').select('*').eq('customer_id', custId);
+  return { returns: rr.error ? [] : (rr.data || []), adj: aa.error ? [] : (aa.data || []), adjOk: !aa.error };
+}
+function ensureCustExtras(id){
+  if(CUST_EXTRAS[id] || CUST_EXTRAS_LOADING[id]) return;
+  CUST_EXTRAS_LOADING[id] = true;
+  loadCustExtras(id).then(x => { CUST_EXTRAS[id] = x; }).catch(() => { CUST_EXTRAS[id] = { returns: [], adj: [], adjOk: false }; })
+    .then(() => { delete CUST_EXTRAS_LOADING[id]; if(curTab === 'cust_ledger' && String(CUR_CUSTOMER) === String(id)) renderView(); });
+}
+// Ledger se invoice-wise hisab: har invoice ki total, mili hui raqam, return, pehle mil chuka aur baqi
+function computeCustInvoices(custId, ex){
+  ex = ex || { returns: [], adj: [] };
+  let rows = DATA.cust_ledgers.filter(l => String(l.customer_id) === String(custId));
+  let map = {};
+  rows.forEach(l => {
+    let bn = String(l.bill_no || '').trim();
+    if(!bn || Number(l.debit || 0) <= 0 || (l.type !== 'sale' && l.type !== 'opening')) return;
+    let o = map[bn] = map[bn] || { inv: bn, date: l.date, total: 0, paid: 0, ret: 0, prior: 0, opening: l.type === 'opening' };
+    o.total += Number(l.debit || 0);
+    if(l.date && l.date < o.date) o.date = l.date;
+  });
+  rows.forEach(l => {
+    let bn = String(l.bill_no || '').trim();
+    if(l.type === 'payment' && map[bn]) map[bn].paid += Number(l.credit || 0);
+  });
+  (ex.returns || []).filter(r => r.status !== 'cancelled').forEach(r => { if(map[r.invoice_no]) map[r.invoice_no].ret += Number(r.total_amount || 0); });
+  (ex.adj || []).forEach(a => { if(map[a.invoice_no]) map[a.invoice_no].prior = Number(a.prior_received || 0); });
+  return Object.values(map).map(o => Object.assign(o, {
+    total: r2(o.total), paid: r2(o.paid), ret: r2(o.ret), prior: r2(o.prior),
+    remaining: Math.max(0, r2(o.total - o.paid - o.ret - o.prior))
+  })).sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : a.inv < b.inv ? -1 : a.inv > b.inv ? 1 : 0);
+}
+// Payment ko purane invoices par taqseem karo
+function autoAllocate(invs, amt){
+  let left = r2(amt), out = [];
+  invs.forEach(i => { if(left <= 0 || i.remaining <= 0) return; let a = Math.min(left, i.remaining); out.push({ inv: i.inv, amt: r2(a) }); left = r2(left - a); });
+  return { alloc: out, left: left };
+}
+function openInvoicesHtml(c, ex, ledgerBal){
+  let invs = computeCustInvoices(c.id, ex);
+  let open = invs.filter(i => i.remaining > 0);
+  let sumRem = r2(open.reduce((a, i) => a + i.remaining, 0));
+  let diff = r2(ledgerBal - sumRem);
+  let rows = open.map(i => '<tr class="border-b"><td class="p-2.5 font-mono text-xs">' + esc(i.inv) + (i.opening ? ' <span class="text-[10px] bg-amber-100 text-amber-800 px-1 rounded">Purana Balance</span>' : '') + '</td>' +
+    '<td class="p-2.5 text-xs">' + esc(i.date || '') + '</td><td class="p-2.5 text-right">' + i.total.toLocaleString() + '</td><td class="p-2.5 text-right">' + (i.ret ? i.ret.toLocaleString() : '-') + '</td>' +
+    '<td class="p-2.5 text-right">' + (i.paid + i.prior ? (i.paid + i.prior).toLocaleString() : '-') + '</td><td class="p-2.5 text-right font-bold text-red-600">' + i.remaining.toLocaleString() + '</td>' +
+    '<td class="p-2.5 text-right">' + (i.opening || !ex.adjOk ? '<span class="text-slate-300">-</span>' : '<input type="number" min="0" class="input !w-24 !py-1 !text-xs text-right" value="' + (i.prior || '') + '" placeholder="0" onchange="savePriorReceived(\'' + esc(i.inv).replace(/'/g, '') + '\', this.value)">') + '</td></tr>').join('') ||
+    '<tr><td colspan="7" class="p-6 text-center text-slate-400">Is customer ka koi invoice baqi nahi ✅</td></tr>';
+  let note = '';
+  if(Math.abs(diff) >= 1){
+    note = '<div class="text-[11px] mt-2 p-2 rounded-lg ' + (diff < 0 ? 'bg-amber-50 text-amber-900' : 'bg-slate-50 text-slate-600') + '">' +
+      'Ledger balance: <b>Rs ' + ledgerBal.toLocaleString() + '</b> | Invoices ka baqi: <b>Rs ' + sumRem.toLocaleString() + '</b> | Farq: <b>Rs ' + diff.toLocaleString() + '</b>' +
+      (diff < 0 ? '<br>Purani wasooliyan (jo kisi invoice se nahi judi) <b>Rs ' + Math.abs(diff).toLocaleString() + '</b> hain. Purane invoices ke "Pehle mila" mein wo raqam bhar dein to farq khatam ho jayega.' : '') + '</div>';
+  }
+  return '<div class="card p-0 mt-4 overflow-auto"><div class="p-3 font-bold text-sm border-b bg-slate-50">📄 Invoice-wise Baqi (Open Invoices)</div>' +
+    (ex.adjOk === false ? '<div class="p-2 text-[11px] bg-amber-50 text-amber-900">⚠️ "Pehle mila" ke liye Supabase mein <b>batch9a.sql</b> chalayein.</div>' : '') +
+    '<table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-2.5 text-left">Invoice</th><th class="p-2.5 text-left">Date</th><th class="p-2.5 text-right">Bill</th><th class="p-2.5 text-right">Return</th><th class="p-2.5 text-right">Mila</th><th class="p-2.5 text-right">Baqi</th><th class="p-2.5 text-right">Pehle mila</th></tr></thead><tbody>' + rows + '</tbody></table>' +
+    '<div class="px-3 pb-3">' + note + '</div></div>';
+}
+function allocBoxHtml(c, ex){
+  let open = computeCustInvoices(c.id, ex).filter(i => i.remaining > 0);
+  let rows = open.map(i => '<div class="flex items-center gap-2 text-xs py-1.5 border-b"><span class="w-28 font-mono">' + esc(i.inv) + '</span><span class="flex-1 text-slate-500">' + esc(i.date || '') + ' | baqi <b class="text-red-600">Rs ' + i.remaining.toLocaleString() + '</b></span>' +
+    '<input type="number" min="0" data-inv="' + esc(i.inv) + '" data-rem="' + i.remaining + '" oninput="clAllocSum()" class="input !w-28 !py-1 text-right" placeholder="0"></div>').join('');
+  return '<div id="clAllocBox" class="mt-3 bg-white border rounded-xl p-3"><div class="flex justify-between items-center mb-2 gap-2"><b class="text-xs">Payment kis invoice ke against? <span class="font-normal text-slate-500">(khali chhorein to purane invoice pehle)</span></b><button type="button" onclick="clAutoAlloc()" class="text-xs bg-slate-800 text-white px-2 py-1 rounded whitespace-nowrap">Purane pehle bharo</button></div>' +
+    (rows || '<div class="text-xs text-slate-500 py-2">Koi invoice baqi nahi. Payment sirf invoice ke against ho sakti hai.</div>') +
+    '<div class="text-xs mt-2">Invoices par: <b id="clAllocTotal">0</b> / Payment: <b id="clAllocAmt">0</b></div></div>';
+}
+function clAllocInputs(){ return Array.from(document.querySelectorAll('#clAllocBox input[data-inv]')); }
+function clAllocSum(){
+  let sum = clAllocInputs().reduce((a, i) => a + Number(i.value || 0), 0);
+  let a = document.getElementById('clAllocTotal'); if(a) a.textContent = r2(sum);
+  let b = document.getElementById('clAllocAmt'); let amtEl = document.getElementById('clAmt'); if(b && amtEl) b.textContent = Number(amtEl.value || 0);
+  return sum;
+}
+function clAutoAlloc(){
+  let amt = Number(document.getElementById('clAmt').value || 0);
+  if(!(amt > 0)) return alert('Pehle upar Amount likhein.');
+  let inputs = clAllocInputs(), left = amt;
+  inputs.forEach(i => { let rem = Number(i.getAttribute('data-rem')), a = Math.min(left, rem); i.value = a > 0 ? r2(a) : ''; left = r2(left - a); });
+  clAllocSum();
+  if(left > 0.5) alert('Payment kul baqi se Rs ' + Math.round(left).toLocaleString() + ' zyada hai.');
+}
+async function savePriorReceived(inv, val){
+  let v = Math.max(0, Number(val || 0)), uid = await getUserId();
+  let r = await supa.from('invoice_adjustments').upsert([{ user_id: uid, customer_id: CUR_CUSTOMER, invoice_no: inv, prior_received: v, updated_at: new Date().toISOString() }], { onConflict: 'user_id,invoice_no' });
+  if(r.error) return alert(/invoice_adjustments/.test(r.error.message) ? 'Pehle Supabase mein naya SQL (batch9a.sql) chalayein.' : r.error.message);
+  delete CUST_EXTRAS[CUR_CUSTOMER];
+  ensureCustExtras(CUR_CUSTOMER);
+  renderView();
+}
+
 function canAccessTab(id){
   if(!LOGGED_IN_STAFF) return true;
   if(id === 'staff_mgmt' || id === 'routes') return false;
@@ -3314,6 +3417,7 @@ function renderView(){
         '<input id="cCnic" class="input" data-nocap placeholder="CNIC">'+
         '<input id="cPerson" class="input" placeholder="Contact Person Name">'+
         custFormRouteHtml()+
+        (isBooker() ? '' : '<input id="cOutstanding" type="number" class="input" placeholder="Outstanding / Purana Balance (Rs)">')+
       '</div>'+
       '<div class="grid md:grid-cols-4 gap-3 bg-slate-50 p-3 rounded-xl">'+
         '<div><label class="text-[11px] font-bold text-slate-500">Default Bill Type</label><select id="cBillType" class="input mt-1"><option value="simple">Simple Bill</option><option value="tax">Tax Invoice</option></select></div>'+
@@ -3340,6 +3444,8 @@ function renderView(){
       return {...e, bal: run};
     });
     let totalBal = run;
+    ensureCustExtras(CUR_CUSTOMER);
+    let cex = CUST_EXTRAS[CUR_CUSTOMER] || { returns: [], adj: [], adjOk: true };
 
     let bankOptions = DATA.banks.map(b => '<option value="'+b.id+'">'+b.name+' ('+(b.account_no||'No Acc')+')</option>').join('');
 
@@ -3355,10 +3461,11 @@ function renderView(){
       '<input id="clDate" type="date" class="input" value="'+new Date().toISOString().split('T')[0]+'">'+
       '<select id="clType" class="input" onchange="toggleClMode(this)"><option value="payment">Payment (Wasooli)</option><option value="sale">Sale Invoice</option></select>'+
       '<select id="clBank" class="input"><option value="">Select Bank / Wallet</option>'+bankOptions+'</select>'+
-      '<input id="clBill" class="input" placeholder="Ref / Bill No">'+
-      '<input id="clAmt" type="number" class="input" placeholder="Amount">'+
+      '<input id="clBill" class="input" style="display:none" placeholder="Bill No (khali ho to MAN-000x lag jayega)">'+
+      '<input id="clAmt" type="number" class="input" placeholder="Amount" oninput="clAllocSum()">'+
       '<input id="clDesc" class="input" placeholder="Note">'+
-    '</div><button onclick="addCustLed()" class="btn-dark mt-3">Add Ledger Entry</button></div>'+
+    '</div>'+allocBoxHtml(c, cex)+'<button onclick="addCustLed()" class="btn-dark mt-3">Add Ledger Entry</button></div>'+
+    openInvoicesHtml(c, cex, totalBal)+
     '<div class="card p-0 mt-4 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-2.5">Date</th><th class="p-2.5">Type & Bank</th><th class="p-2.5">Ref</th><th class="p-2.5">Desc</th><th class="p-2.5">Debit (Sale)</th><th class="p-2.5">Credit (Paid)</th><th class="p-2.5">Balance</th></tr></thead><tbody>'+ledgerRows+'</tbody></table></div>';
     return;
   }
@@ -3509,6 +3616,7 @@ function renderView(){
           '<div id="rowAddTax" class="flex justify-between items-center text-slate-600"><span>Additional Tax (<input id="addTaxRate" type="number" disabled class="w-14 border rounded px-1 text-center text-xs font-bold bg-slate-100"> %):</span><b id="lblAddTax">Rs 0</b></div>'+
           '<div id="rowNonReg" class="flex justify-between items-center text-amber-700 bg-amber-50 p-1.5 rounded"><span>Non-Registered Tax (<input id="nonRegTaxRate" type="number" disabled class="w-16 border rounded px-1 text-center text-xs font-bold bg-slate-100"> %):</span><b id="lblNonRegTax">Rs 0</b></div>'+
           (!LOGGED_IN_STAFF && !EDIT_BILL_ID ? '<label class="flex items-center gap-2 text-xs text-amber-800 bg-amber-50 p-2 rounded-lg cursor-pointer"><input type="checkbox" id="saleAsOrder" onchange="SALE_AS_ORDER=this.checked"> ⏳ Is bill ko Order ke taur par rakhein (supply baad mein hogi)</label>' : '')+
+          (!LOGGED_IN_STAFF && !EDIT_BILL_ID ? '<div class="bg-green-50 p-2 rounded-lg text-xs text-green-800"><label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="saleCounter"> 💵 Counter Sale (paise abhi mil gaye)</label><select id="saleCounterBank" class="input mt-1 !py-1 !text-xs"><option value="">Cash</option>' + DATA.banks.map(b => '<option value="' + b.id + '">' + esc(b.name) + '</option>').join('') + '</select></div>' : '')+
           (LOGGED_IN_STAFF && !EDIT_BILL_ID ? '<div class="text-[11px] text-amber-800 bg-amber-50 p-2 rounded-lg">⏳ Aap ka bill pehle Orders window mein jayega. Owner supply ke baad finalize karega.</div>' : '')+
           '<div class="border-t pt-2 flex justify-between items-center">'+
             '<div><div class="text-xs text-slate-500 font-bold uppercase">Grand Total</div><div class="text-2xl font-bold text-green-600" id="lblGrandTotal">Rs 0</div></div>'+
@@ -3720,6 +3828,10 @@ function onSaleCustChange(){
 function toggleClMode(sel){
   let bankEl = document.getElementById('clBank');
   if(bankEl) bankEl.style.display = sel.value === 'payment' ? 'block' : 'none';
+  let billEl = document.getElementById('clBill');
+  if(billEl) billEl.style.display = sel.value === 'payment' ? 'none' : 'block';
+  let box = document.getElementById('clAllocBox');
+  if(box) box.style.display = sel.value === 'payment' ? 'block' : 'none';
 }
 
 function openCustLedger(id){
@@ -3731,23 +3843,38 @@ function openCustLedger(id){
 
 async function addCustLed(){
   let amt = Number(document.getElementById('clAmt').value || 0);
-  if(!amt) return alert('Amount darj karein!');
+  if(!(amt > 0)) return alert('Amount darj karein!');
   let type = document.getElementById('clType').value;
   let bankId = document.getElementById('clBank').value || null;
   let uid = await getUserId();
-  let payload = {
-    user_id: uid,
-    customer_id: CUR_CUSTOMER,
-    date: document.getElementById('clDate').value,
-    type: type,
-    bank_id: type === 'payment' ? bankId : null,
-    bill_no: document.getElementById('clBill').value,
-    description: document.getElementById('clDesc').value,
-    debit: type === 'sale' ? amt : 0,
-    credit: type === 'payment' ? amt : 0
-  };
-  let { error } = await supa.from('customer_ledger').insert([payload]);
+  let date = document.getElementById('clDate').value;
+  let note = document.getElementById('clDesc').value;
+  let rows = [];
+  if(type === 'sale'){
+    let bn = (document.getElementById('clBill').value || '').trim() || padNo('MAN-', nextNumFor('MAN-'));
+    rows.push({ user_id: uid, customer_id: CUR_CUSTOMER, date: date, type: 'sale', bank_id: null, bill_no: bn, description: note || 'Manual sale entry', debit: amt, credit: 0 });
+  } else {
+    let ex = CUST_EXTRAS[CUR_CUSTOMER];
+    if(!ex) return alert('Invoice ki list load ho rahi hai, ek second baad dobara koshish karein.');
+    let open = computeCustInvoices(CUR_CUSTOMER, ex).filter(i => i.remaining > 0);
+    if(!open.length) return alert('Is customer ka koi invoice baqi nahi. Payment sirf invoice ke against ho sakti hai.');
+    let manual = clAllocInputs().map(i => ({ inv: i.getAttribute('data-inv'), amt: r2(i.value) })).filter(a => a.amt > 0);
+    let alloc;
+    if(manual.length){
+      let sum = r2(manual.reduce((a, x) => a + x.amt, 0));
+      if(Math.abs(sum - amt) > 0.5) return alert('Invoices par bante hue raqam (Rs ' + sum.toLocaleString() + ') aur payment (Rs ' + amt.toLocaleString() + ') barabar nahi.');
+      for(let a of manual){ let inv = open.find(i => i.inv === a.inv); if(!inv || a.amt > inv.remaining + 0.5) return alert(a.inv + ' ka baqi Rs ' + (inv ? inv.remaining.toLocaleString() : 0) + ' hai, us se zyada nahi ho sakta.'); }
+      alloc = manual;
+    } else {
+      let res = autoAllocate(open, amt);
+      if(res.left > 0.5) return alert('Payment (Rs ' + amt.toLocaleString() + ') kul baqi se Rs ' + Math.round(res.left).toLocaleString() + ' zyada hai.');
+      alloc = res.alloc;
+    }
+    alloc.forEach(a => rows.push({ user_id: uid, customer_id: CUR_CUSTOMER, date: date, type: 'payment', bank_id: bankId, bill_no: a.inv, description: note || ('Payment against ' + a.inv), debit: 0, credit: a.amt }));
+  }
+  let { error } = await supa.from('customer_ledger').insert(rows);
   if(error){ alert(error.message); return; }
+  delete CUST_EXTRAS[CUR_CUSTOMER];
   await loadAll();
   openCustLedger(CUR_CUSTOMER);
 }
@@ -4052,6 +4179,9 @@ async function saveFinalBill(){
 
 async function saveFinalBillInner(salesmanId, totals){
   let oldBill = EDIT_BILL_ID ? DATA.bills.find(b => String(b.id) === String(EDIT_BILL_ID)) : null;
+  let counterEl = document.getElementById('saleCounter');
+  let isCounter = !!(counterEl && counterEl.checked && !oldBill && !LOGGED_IN_STAFF);
+  if(isCounter && SALE_AS_ORDER === true) return alert('Counter Sale ke liye "Order ke taur par rakhein" ka tick hata dein.');
   let invNo;
   let clientUuid = (!oldBill && LOGGED_IN_STAFF) ? newUuid() : null;
   if(clientUuid && (OFFLINE_MODE || (typeof navigator !== 'undefined' && navigator.onLine === false))) return await queueOfflineOrder(salesmanId, totals, clientUuid);
@@ -4108,6 +4238,13 @@ async function saveFinalBillInner(salesmanId, totals){
       user_id: uid, customer_id: totals.custId, date: ledgerDate, type: 'sale', bill_no: invNo,
       description: 'Sale Bill Total: Rs ' + totals.grandTotal, debit: totals.grandTotal, credit: 0
     }]);
+    if(isCounter){
+      let cb = document.getElementById('saleCounterBank');
+      await supa.from('customer_ledger').insert([{
+        user_id: uid, customer_id: totals.custId, date: ledgerDate, type: 'payment', bank_id: (cb && cb.value) ? cb.value : null, bill_no: invNo,
+        description: 'Counter Sale payment (invoice ' + invNo + ')', debit: 0, credit: totals.grandTotal
+      }]);
+    }
   }
 
   if(pendingNow) alert((oldBill ? 'Order Update' : 'Order Submit') + ' ho gaya hai! Invoice Number: ' + invNo + '\n(Ye Orders window mein hai, supply ke baad finalize hoga.)');
@@ -4201,6 +4338,8 @@ function editCust(id){
   document.getElementById('cStn').value = c.stn || '';
   document.getElementById('cCnic').value = c.cnic || '';
   document.getElementById('cPerson').value = c.contact_person || '';
+  let ob = document.getElementById('cOutstanding');
+  if(ob){ ob.value = ''; ob.disabled = true; ob.placeholder = 'Outstanding (sirf naye customer par)'; }
   let rs = document.getElementById('cRoute');
   if(rs){
     if(isBooker()){
@@ -4222,8 +4361,10 @@ function editCust(id){
 
 function cancelCust(){
   EDIT_CUST_ID = null;
-  ['cName', 'cPhone', 'cArea', 'cNtn', 'cStn', 'cCnic', 'cPerson'].forEach(i => { if(document.getElementById(i)) document.getElementById(i).value = ''; });
+  ['cName', 'cPhone', 'cArea', 'cNtn', 'cStn', 'cCnic', 'cPerson', 'cOutstanding'].forEach(i => { if(document.getElementById(i)) document.getElementById(i).value = ''; });
   if(document.getElementById('cRegistered')) document.getElementById('cRegistered').value = 'false';
+  let ob0 = document.getElementById('cOutstanding');
+  if(ob0){ ob0.disabled = false; ob0.placeholder = 'Outstanding / Purana Balance (Rs)'; }
   let rs0 = document.getElementById('cRoute');
   if(rs0){
     if(isBooker()){ rs0.disabled = !bookerAllRoutes(); if(LOGGED_IN_STAFF.default_route_id) rs0.value = LOGGED_IN_STAFF.default_route_id; }
@@ -4274,7 +4415,14 @@ async function saveCustomer(){
   if(stnVal || (oldC && oldC.stn)) payload.stn = stnVal;
   if(cnicVal || (oldC && oldC.cnic)) payload.cnic = cnicVal;
   if(perVal || (oldC && oldC.contact_person)) payload.contact_person = perVal;
-  let cres = EDIT_CUST_ID ? await supa.from('customers').update(payload).eq('id', EDIT_CUST_ID) : await supa.from('customers').insert([payload]);
+  let obEl = document.getElementById('cOutstanding');
+  let outAmt = (!EDIT_CUST_ID && obEl && !isBooker()) ? Number(obEl.value || 0) : 0;
+  let cres = EDIT_CUST_ID ? await supa.from('customers').update(payload).eq('id', EDIT_CUST_ID) : (outAmt ? await supa.from('customers').insert([payload]).select('id') : await supa.from('customers').insert([payload]));
+  if(!cres.error && outAmt && cres.data && cres.data[0]){
+    let obRow = { user_id: uid, customer_id: cres.data[0].id, date: new Date().toISOString().split('T')[0], type: 'opening', bill_no: outAmt > 0 ? padNo('OB-', nextNumFor('OB-')) : 'OPENING', description: 'Opening Balance (Outstanding)', debit: outAmt > 0 ? outAmt : 0, credit: outAmt < 0 ? -outAmt : 0 };
+    let lr = await supa.from('customer_ledger').insert([obRow]);
+    if(lr.error) alert('Customer ban gaya lekin Outstanding save nahi hua: ' + lr.error.message);
+  }
   if(cres.error){
     if(/ntn_cnic|contact_person|\bstn\b|\bcnic\b/i.test(cres.error.message)) alert('NTN / STN / CNIC / Contact Person save karne ke liye pehle Supabase mein naya SQL (batch6.sql) chalayein.');
     else alert(cres.error.message);
