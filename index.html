@@ -39,7 +39,7 @@ const supa = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: { persistSession: false }
 });
 
-let DATA={customers:[],items:[],bills:[],companies:[],ledgers:[],cust_ledgers:[],banks:[],purchases:[],salesmen:[],all_users:[], audit_logs:[], staff:[], staff_roles:[], invoice_formats:[], bill_returns:[], routes:[], brands:[], report_access:[], client_reports_all:[]};
+let DATA={customers:[],items:[],bills:[],companies:[],ledgers:[],cust_ledgers:[],banks:[],purchases:[],salesmen:[],all_users:[], audit_logs:[], staff:[], staff_roles:[], invoice_formats:[], bill_returns:[], routes:[], brands:[], report_access:[], client_reports_all:[], load_passes:[], load_pass_lines:[]};
 let CUR_CUSTOMER=null, CUR_COMPANY=null, SALE_ITEMS=[], PURCHASE_ITEMS=[], EDIT_ITEM_ID=null, EDIT_COMP_ID=null, EDIT_CUST_ID=null, EDIT_BILL_ID=null, EDIT_BANK_ID=null, EDIT_SALESMAN_ID=null, EDIT_STAFF_ID=null;
 let HIST_FILTERS = { inv: '', date: '', cust: '', type: '', booker: '' };
 let CUST_SEARCH = '', ITEM_SEARCH = '', COMP_SEARCH = '', SALESMAN_SEARCH = '', ACCOUNTS_SEARCH = '', STAFF_SEARCH = '', LAST_FOCUSED_HIST_ID = 'histInv';
@@ -65,6 +65,7 @@ let USER_TABS=[
   {id:'orders',label:'Orders (Pending)',icon:'⏳'},
   {id:'history',label:'Sales History',icon:'📜'},
   {id:'returns',label:'Returns',icon:'↩️'},
+  {id:'loadpass',label:'Load Pass',icon:'🚚'},
   {id:'cust',label:'Customers',icon:'👥'},
   {id:'routes',label:'Routes',icon:'🗺️'},
   {id:'staff_mgmt',label:'Staff Management',icon:'🧑‍💻'},
@@ -86,6 +87,7 @@ const PERM_TABS = [
   {id:'orders',label:'Orders (Pending)',icon:'⏳'},
   {id:'history',label:'Sales History',icon:'📜'},
   {id:'returns',label:'Returns',icon:'↩️'},
+  {id:'loadpass',label:'Load Pass',icon:'🚚'},
   {id:'cust',label:'Customers',icon:'👥'},
   {id:'reports',label:'Reports',icon:'📈'},
   {id:'banks',label:'Banks & Accounts',icon:'🏦'},
@@ -618,7 +620,7 @@ async function importExcel(kind, input){
 // ==================== REAL-TIME UPDATE ====================
 let RT_CHANNEL = null, RT_TIMER = null, RT_POLL = null;
 const RT_DIRTY = new Set();
-const RT_MAP = { bills:'bills', customers:'customers', items:'items', companies:'companies', vendor_ledgers:'ledgers', customer_ledger:'cust_ledgers', banks:'banks', purchases:'purchases', purchase_items:'purchases', staff:'staff', staff_roles:'staff_roles', bill_returns:'bill_returns', routes:'routes', item_companies:'brands', profiles:'all_users', audit_logs:'audit_logs' };
+const RT_MAP = { bills:'bills', customers:'customers', items:'items', companies:'companies', vendor_ledgers:'ledgers', customer_ledger:'cust_ledgers', banks:'banks', purchases:'purchases', purchase_items:'purchases', staff:'staff', staff_roles:'staff_roles', bill_returns:'bill_returns', routes:'routes', item_companies:'brands', load_passes:'load_passes', load_pass_lines:'load_pass_lines', profiles:'all_users', audit_logs:'audit_logs' };
 
 function stopRealtime(){
   if(RT_CHANNEL){ try { supa.removeChannel(RT_CHANNEL); } catch(_) {} RT_CHANNEL = null; }
@@ -633,7 +635,7 @@ function onLiveChange(table){
 }
 function ensureRealtime(){
   if(RT_CHANNEL || !APP_READY_UID) return;
-  let tables = CURRENT_USER_ROLE === 'super_admin' ? ['profiles', 'staff', 'audit_logs'] : ['bills', 'customers', 'items', 'companies', 'customer_ledger', 'vendor_ledgers', 'banks', 'purchases', 'purchase_items', 'staff', 'staff_roles', 'bill_returns', 'routes', 'item_companies'];
+  let tables = CURRENT_USER_ROLE === 'super_admin' ? ['profiles', 'staff', 'audit_logs'] : ['bills', 'customers', 'items', 'companies', 'customer_ledger', 'vendor_ledgers', 'banks', 'purchases', 'purchase_items', 'staff', 'staff_roles', 'bill_returns', 'routes', 'item_companies', 'load_passes', 'load_pass_lines'];
   let ch = supa.channel('qnh-live-' + APP_READY_UID);
   tables.forEach(t => ch.on('postgres_changes', { event: '*', schema: 'public', table: t }, () => onLiveChange(t)));
   ch.subscribe(status => {
@@ -1490,7 +1492,7 @@ function renderReturnsView(v){
   }).join('') || '<tr><td colspan="7" class="p-8 text-center text-slate-400">Abhi koi return nahi hua</td></tr>';
   let histCard = '<div class="card p-4 mb-4"><input id="retSearch" class="input" placeholder="Search Return (Return No, Invoice, Customer)..." value="' + esc(RET_SEARCH) + '" oninput="RET_SEARCH=this.value; renderView();"></div>' +
     '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Return No</th><th class="p-3 text-left">Date & Time</th><th class="p-3 text-left">Invoice</th><th class="p-3 text-left">Customer</th><th class="p-3 text-left">Value</th><th class="p-3 text-left">Status</th><th class="p-3 text-center">Action</th></tr></thead><tbody>' + hist + '</tbody></table></div>';
-  v.innerHTML = picker + '<h3 class="font-bold mb-3">Returns ki History</h3>' + histCard;
+  v.innerHTML = (LP.returnFrom ? '<button onclick="lpBackFromReturn()" class="mb-3 px-4 py-2 bg-slate-800 text-white rounded-xl text-sm font-bold">← Load Pass par wapas</button>' : '') + picker + '<h3 class="font-bold mb-3">Returns ki History</h3>' + histCard;
 }
 
 async function saveReturn(){
@@ -2384,8 +2386,10 @@ function ensureCustExtras(id){
 }
 // Ledger se invoice-wise hisab: har invoice ki total, mili hui raqam, return, pehle mil chuka aur baqi
 function computeCustInvoices(custId, ex){
+  return computeInvFromRows(DATA.cust_ledgers.filter(l => String(l.customer_id) === String(custId)), ex);
+}
+function computeInvFromRows(rows, ex){
   ex = ex || { returns: [], adj: [] };
-  let rows = DATA.cust_ledgers.filter(l => String(l.customer_id) === String(custId));
   let map = {};
   rows.forEach(l => {
     let bn = String(l.bill_no || '').trim();
@@ -2462,6 +2466,311 @@ async function savePriorReceived(inv, val){
   delete CUST_EXTRAS[CUR_CUSTOMER];
   ensureCustExtras(CUR_CUSTOMER);
   renderView();
+}
+
+// ==================== LOAD PASS (Batch 9 / Hissa 1) ====================
+let LP = { hdr: {}, mode: 'list', id: null, sel: { deliv: {}, recov: {} }, q: '', qr: '', from: '', status: '', returnFrom: null, adj: null, adjLoading: false };
+const n0 = n => Math.round(Number(n || 0)).toLocaleString();
+const todayStr = () => { let d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+function lpIsSupplierRole(st){ let r = findRoleForStaff(st); return !!r && String(r.name || '').trim().toLowerCase() === 'supplier'; }
+function lpSuppliers(){ let sup = DATA.staff.filter(lpIsSupplierRole); return sup.length ? sup : DATA.staff; }
+function lpLines(pid){ return DATA.load_pass_lines.filter(l => String(l.pass_id) === String(pid)); }
+function lpPass(id){ return DATA.load_passes.find(p => String(p.id) === String(id)); }
+function lpCust(id){ return DATA.customers.find(x => String(x.id) === String(id)) || {}; }
+function lpInOpenPass(inv){ return DATA.load_pass_lines.some(l => l.is_open && l.invoice_no === inv); }
+function nextLpNo(){ let max = 0; DATA.load_passes.forEach(p => { let m = /^LP-(\d+)$/.exec(p.pass_no || ''); if(m) max = Math.max(max, Number(m[1])); }); return max + 1; }
+// Load Pass ke dauran bane hue returns (line banne ke baad ke)
+function lpReturnAmt(l){
+  let t0 = parseTs(l.created_at);
+  return r2(DATA.bill_returns.filter(r => r.status !== 'cancelled' && r.invoice_no === l.invoice_no && !(parseTs(r.created_at) < t0)).reduce((a, r) => a + Number(r.total_amount || 0), 0));
+}
+function lpPendingDelivery(){
+  let taken = {};
+  DATA.load_pass_lines.forEach(l => { if(l.kind === 'delivery' && (l.is_open || l.delivered)) taken[l.invoice_no] = true; });
+  return finBills().filter(b => b.customer_id && !taken[b.invoice_no]);
+}
+function lpAllOpenInvoices(){
+  let by = {};
+  DATA.cust_ledgers.forEach(l => { (by[l.customer_id] = by[l.customer_id] || []).push(l); });
+  let ex = { returns: DATA.bill_returns, adj: LP.adj || [] }, out = [];
+  Object.keys(by).forEach(cid => computeInvFromRows(by[cid], ex).forEach(i => { if(i.remaining > 0) out.push(Object.assign(i, { customer_id: cid })); }));
+  return out;
+}
+function lpEnsureAdj(){
+  if(LP.adj || LP.adjLoading) return;
+  LP.adjLoading = true;
+  supa.from('invoice_adjustments').select('*').then(r => { LP.adj = r.error ? [] : (r.data || []); LP.adjLoading = false; if(curTab === 'loadpass') renderView(); });
+}
+function lpGo(mode, id){
+  LP.mode = mode; if(id !== undefined) LP.id = id;
+  if(mode === 'new') LP.hdr = {};
+  if(mode === 'new' || mode === 'add'){ LP.sel = { deliv: {}, recov: {} }; LP.q = ''; LP.qr = ''; if(!LP.from) LP.from = (() => { let d = new Date(); d.setDate(d.getDate() - 7); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })(); LP.adj = null; lpEnsureAdj(); }
+  renderView();
+}
+function lpTog(kind, key, on){ if(on) LP.sel[kind][key] = true; else delete LP.sel[kind][key]; renderView(); }
+
+function lpPickHtml(){
+  let q = (LP.q || '').toLowerCase(), qr = (LP.qr || '').toLowerCase();
+  let fromD = LP.from ? new Date(LP.from + 'T00:00:00') : null;
+  let dl = lpPendingDelivery().filter(b => {
+    if(fromD && parseTs(b.created_at) < fromD) return false;
+    return !q || (b.invoice_no + ' ' + lpCust(b.customer_id).name + ' ' + (lpCust(b.customer_id).area || '')).toLowerCase().includes(q);
+  }).slice(0, 150);
+  let dRows = dl.map(b => '<tr class="border-b"><td class="p-2.5"><input type="checkbox" class="w-5 h-5" ' + (LP.sel.deliv[b.id] ? 'checked ' : '') + 'onchange="lpTog(\'deliv\', \'' + b.id + '\', this.checked)"></td><td class="p-2.5 font-mono text-xs">' + esc(b.invoice_no) + '</td><td class="p-2.5 text-xs">' + esc(billDateStr(b)) + '</td><td class="p-2.5">' + esc(lpCust(b.customer_id).name || '-') + '</td><td class="p-2.5 text-xs">' + esc(lpCust(b.customer_id).area || '') + '</td><td class="p-2.5 text-right font-bold">' + n0(b.total_amount) + '</td></tr>').join('') || '<tr><td colspan="6" class="p-6 text-center text-slate-400">Koi finalized bill nahi mila (jo kisi Load Pass mein na ho)</td></tr>';
+  let rl = LP.adj ? lpAllOpenInvoices().filter(i => !lpInOpenPass(i.inv)).filter(i => !qr || (i.inv + ' ' + lpCust(i.customer_id).name + ' ' + (lpCust(i.customer_id).area || '')).toLowerCase().includes(qr)).sort((a, b) => a.date < b.date ? -1 : 1).slice(0, 150) : [];
+  let rRows = !LP.adj ? '<tr><td colspan="6" class="p-6 text-center text-slate-400">Load ho raha hai...</td></tr>' : (rl.map(i => '<tr class="border-b"><td class="p-2.5"><input type="checkbox" class="w-5 h-5" ' + (LP.sel.recov[i.inv] ? 'checked ' : '') + 'onchange="lpTog(\'recov\', \'' + esc(i.inv) + '\', this.checked)"></td><td class="p-2.5 font-mono text-xs">' + esc(i.inv) + '</td><td class="p-2.5 text-xs">' + esc(i.date || '') + '</td><td class="p-2.5">' + esc(lpCust(i.customer_id).name || '-') + '</td><td class="p-2.5 text-xs">' + esc(lpCust(i.customer_id).area || '') + '</td><td class="p-2.5 text-right font-bold text-red-600">' + n0(i.remaining) + '</td></tr>').join('') || '<tr><td colspan="6" class="p-6 text-center text-slate-400">Koi baqi invoice nahi mila</td></tr>');
+  let th = '<thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-2.5 w-10"></th><th class="p-2.5 text-left">Invoice</th><th class="p-2.5 text-left">Date</th><th class="p-2.5 text-left">Customer</th><th class="p-2.5 text-left">Area</th><th class="p-2.5 text-right">Raqam</th></tr></thead>';
+  return '<div class="card p-0 overflow-auto mb-4"><div class="p-3 font-bold text-sm border-b bg-slate-50 flex flex-wrap gap-2 items-center justify-between"><span>📦 Delivery ke bills <span class="text-xs font-normal text-slate-500">(finalized, abhi kisi Load Pass mein nahi)</span></span><span class="flex gap-2"><input id="lpQ" class="input !py-1 !text-xs !w-44" placeholder="🔍 invoice / customer" value="' + esc(LP.q) + '" oninput="LP.q=this.value; renderView();"><input id="lpFrom" type="date" class="input !py-1 !text-xs !w-36" value="' + esc(LP.from) + '" onchange="LP.from=this.value; renderView();"></span></div><table class="w-full text-sm">' + th + '<tbody>' + dRows + '</tbody></table></div>' +
+    '<div class="card p-0 overflow-auto mb-4"><div class="p-3 font-bold text-sm border-b bg-slate-50 flex flex-wrap gap-2 items-center justify-between"><span>💰 Recovery ke bills <span class="text-xs font-normal text-slate-500">(purane baqi invoices)</span></span><input id="lpQr" class="input !py-1 !text-xs !w-52" placeholder="🔍 invoice / customer / area" value="' + esc(LP.qr) + '" oninput="LP.qr=this.value; renderView();"></div><table class="w-full text-sm">' + th + '<tbody>' + rRows + '</tbody></table></div>';
+}
+function lpSelCount(){ return Object.keys(LP.sel.deliv).length + Object.keys(LP.sel.recov).length; }
+function lpBuildLines(passId, uid){
+  let rows = [], open = LP.adj ? lpAllOpenInvoices() : [];
+  Object.keys(LP.sel.deliv).forEach(id => { let b = DATA.bills.find(x => String(x.id) === String(id)); if(b) rows.push({ user_id: uid, pass_id: passId, kind: 'delivery', bill_id: b.id, invoice_no: b.invoice_no, customer_id: b.customer_id, bill_amount: Number(b.total_amount || 0), recv_cash: 0, recv_wallet: 0, remarks: null, delivered: true, is_open: true }); });
+  Object.keys(LP.sel.recov).forEach(inv => { let i = open.find(x => x.inv === inv); if(i) rows.push({ user_id: uid, pass_id: passId, kind: 'recovery', bill_id: null, invoice_no: inv, customer_id: i.customer_id, bill_amount: i.remaining, recv_cash: 0, recv_wallet: 0, remarks: null, delivered: true, is_open: true }); });
+  return rows;
+}
+function lpErr(e){
+  let m = String((e && e.message) || e || '');
+  if(/load_pass/i.test(m) && /exist|schema cache|could not find/i.test(m)) return 'Pehle Supabase mein naya SQL (batch9b.sql) chalayein.';
+  if(/duplicate|unique/i.test(m)) return 'Koi bill pehle se kisi khuli Load Pass mein hai. Page refresh karke dobara chunein.';
+  return m;
+}
+async function lpCreate(){
+  let sup = document.getElementById('lpSupplier').value;
+  if(!sup) return alert('Supplier chunein.');
+  if(!lpSelCount()) return alert('Kam az kam ek bill chunein.');
+  let uid = await getUserId(), st = DATA.staff.find(x => String(x.id) === String(sup)), val = id => (document.getElementById(id).value || '').trim();
+  let pass = { user_id: uid, pass_no: padNo('LP-', nextLpNo()), pass_date: val('lpDate') || todayStr(), supplier_staff_id: sup, supplier_name: st ? st.name : '', helper_name: val('lpHelper'), driver_name: val('lpDriver'), van_no: val('lpVan'), status: 'open' };
+  let r = await supa.from('load_passes').insert([pass]).select('id');
+  if(r.error || !r.data || !r.data[0]) return alert(lpErr(r.error || 'Load Pass nahi bana'));
+  let pid = r.data[0].id;
+  let lr = await supa.from('load_pass_lines').insert(lpBuildLines(pid, uid));
+  if(lr.error){ await supa.from('load_passes').delete().eq('id', pid); return alert(lpErr(lr.error)); }
+  LP.mode = 'sheet'; LP.id = pid; LP.sel = { deliv: {}, recov: {} };
+  await loadAll();
+}
+async function lpAddLines(){
+  let p = lpPass(LP.id);
+  if(!p || p.status !== 'open') return alert('Ye Load Pass band hai.');
+  if(!lpSelCount()) return alert('Kam az kam ek bill chunein.');
+  let lr = await supa.from('load_pass_lines').insert(lpBuildLines(p.id, await getUserId()));
+  if(lr.error) return alert(lpErr(lr.error));
+  LP.mode = 'sheet'; LP.sel = { deliv: {}, recov: {} };
+  await loadAll();
+}
+async function lpSetLine(id, field, value){
+  let l = DATA.load_pass_lines.find(x => String(x.id) === String(id));
+  if(!l || !l.is_open) return;
+  let v = value;
+  if(field === 'recv_cash' || field === 'recv_wallet') v = Math.max(0, Number(value || 0));
+  else if(field === 'remarks') v = String(value || '').trim() || null;
+  else if(field === 'wallet_bank_id') v = value || null;
+  else if(field === 'delivered') v = !!value;
+  let patch = {}; patch[field] = v; patch.updated_at = new Date().toISOString();
+  let r = await supa.from('load_pass_lines').update(patch).eq('id', id).eq('is_open', true).select('id');
+  if(r.error || !r.data || !r.data.length){ alert('Save nahi hua: ' + (r.error ? r.error.message : 'ye Load Pass band ho chuka hai.')); await loadAll(); return; }
+  Object.assign(l, patch);
+  setTimeout(() => { if(curTab === 'loadpass') renderView(); }, 250);
+}
+async function lpSetHdr(field, value){
+  let p = lpPass(LP.id); if(!p || p.status !== 'open') return;
+  let patch = {}; patch[field] = String(value || '').trim();
+  let r = await supa.from('load_passes').update(patch).eq('id', p.id).eq('status', 'open').select('id');
+  if(r.error) return alert(r.error.message);
+  Object.assign(p, patch);
+}
+async function lpRemoveLine(id){
+  if(!confirm('Ye bill Load Pass se hata dein?')) return;
+  let r = await supa.from('load_pass_lines').delete().eq('id', id).eq('is_open', true);
+  if(r.error) return alert(r.error.message);
+  await loadAll();
+}
+async function lpDeletePass(id){
+  if(LOGGED_IN_STAFF) return alert('Sirf owner Load Pass delete kar sakta hai.');
+  let p = lpPass(id); if(!p || p.status !== 'open') return;
+  if(!confirm('Load Pass ' + p.pass_no + ' delete karein? Is ke saare bills wapas free ho jayenge.')) return;
+  let r = await supa.from('load_passes').delete().eq('id', id).eq('status', 'open');
+  if(r.error) return alert(r.error.message);
+  LP.mode = 'list'; LP.id = null;
+  await loadAll();
+}
+function lpGoReturn(inv){
+  LP.returnFrom = LP.id;
+  openTab('returns');
+  retPick(inv);
+}
+function lpBackFromReturn(){ let id = LP.returnFrom; LP.returnFrom = null; LP.mode = 'sheet'; LP.id = id; openTab('loadpass'); }
+
+function lpRowHtml(l, open){
+  let c = lpCust(l.customer_id), ret = lpReturnAmt(l), cash = Number(l.recv_cash || 0), wal = Number(l.recv_wallet || 0);
+  let baqi = r2(Number(l.bill_amount || 0) - ret - cash - wal);
+  let dis = open ? '' : ' disabled';
+  let bankSel = '<select class="input !py-1 !text-[11px] mt-1"' + dis + ' onchange="lpSetLine(\'' + l.id + '\', \'wallet_bank_id\', this.value)"><option value="">Wallet / Bank?</option>' + DATA.banks.map(b => '<option value="' + b.id + '"' + (String(b.id) === String(l.wallet_bank_id) ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('') + '</select>';
+  return '<tr class="border-b align-top"><td class="p-2.5"><div class="font-mono text-xs font-bold">' + esc(l.invoice_no) + '</div><div class="text-sm">' + esc(c.name || '-') + '</div><div class="text-[11px] text-slate-400">' + esc(c.area || '') + '</div></td>' +
+    '<td class="p-2.5 text-right">' + n0(l.bill_amount) + '</td><td class="p-2.5 text-right ' + (ret ? 'text-red-600 font-bold' : 'text-slate-300') + '">' + (ret ? n0(ret) : '-') + '</td>' +
+    '<td class="p-2.5"><input id="lp_' + l.id + '_cash" type="number" min="0" class="input !py-1 !w-24 text-right"' + dis + ' value="' + (cash || '') + '" placeholder="Cash" onchange="lpSetLine(\'' + l.id + '\', \'recv_cash\', this.value)"></td>' +
+    '<td class="p-2.5"><input id="lp_' + l.id + '_wallet" type="number" min="0" class="input !py-1 !w-24 text-right"' + dis + ' value="' + (wal || '') + '" placeholder="Wallet" onchange="lpSetLine(\'' + l.id + '\', \'recv_wallet\', this.value)">' + (wal > 0 ? bankSel : '') + '</td>' +
+    '<td class="p-2.5 text-right font-bold ' + (baqi > 0 ? 'text-red-600' : 'text-green-700') + '">' + n0(baqi) + '</td>' +
+    '<td class="p-2.5"><input id="lp_' + l.id + '_remarks" class="input !py-1 !text-xs !w-40"' + dis + ' value="' + esc(l.remarks || '') + '" placeholder="Remarks" onchange="lpSetLine(\'' + l.id + '\', \'remarks\', this.value)"></td>' +
+    '<td class="p-2.5 text-center">' + (l.kind === 'delivery' ? '<input type="checkbox" class="w-5 h-5" title="Deliver ho gaya"' + dis + (l.delivered ? ' checked' : '') + ' onchange="lpSetLine(\'' + l.id + '\', \'delivered\', this.checked)">' : '<span class="text-slate-300">-</span>') + '</td>' +
+    '<td class="p-2.5 whitespace-nowrap">' + (open ? '<button onclick="lpGoReturn(\'' + esc(l.invoice_no) + '\')" class="px-2 py-1 bg-amber-500 text-white rounded text-[11px] font-bold">↩ Return</button> <button onclick="lpRemoveLine(\'' + l.id + '\')" class="px-2 py-1 bg-red-500 text-white rounded text-[11px] font-bold">✕</button>' : '') + '</td></tr>';
+}
+function lpTableHtml(title, lines, open){
+  let sum = k => r2(lines.reduce((a, l) => a + Number(l[k] || 0), 0));
+  let ret = r2(lines.reduce((a, l) => a + lpReturnAmt(l), 0));
+  let head = '<thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-2.5 text-left">Invoice / Customer</th><th class="p-2.5 text-right">Bill</th><th class="p-2.5 text-right">Return</th><th class="p-2.5">Cash</th><th class="p-2.5">Wallet</th><th class="p-2.5 text-right">Baqi</th><th class="p-2.5 text-left">Remarks</th><th class="p-2.5">Deliver</th><th class="p-2.5"></th></tr></thead>';
+  let rows = lines.map(l => lpRowHtml(l, open)).join('') || '<tr><td colspan="9" class="p-6 text-center text-slate-400">Is hisse mein koi bill nahi</td></tr>';
+  let foot = '<tfoot class="bg-slate-50 font-bold text-sm"><tr><td class="p-2.5">Total (' + lines.length + ')</td><td class="p-2.5 text-right">' + n0(sum('bill_amount')) + '</td><td class="p-2.5 text-right">' + n0(ret) + '</td><td class="p-2.5 text-center">' + n0(sum('recv_cash')) + '</td><td class="p-2.5 text-center">' + n0(sum('recv_wallet')) + '</td><td class="p-2.5 text-right">' + n0(r2(sum('bill_amount') - ret - sum('recv_cash') - sum('recv_wallet'))) + '</td><td colspan="3"></td></tr></tfoot>';
+  return '<div class="card p-0 overflow-auto mb-4"><div class="p-3 font-bold text-sm border-b bg-slate-50">' + title + '</div><table class="w-full text-sm">' + head + '<tbody>' + rows + '</tbody>' + foot + '</table></div>';
+}
+function lpDiffUpdate(){
+  let p = lpPass(LP.id); if(!p) return;
+  let exp = r2(lpLines(p.id).reduce((a, l) => a + Number(l.recv_cash || 0), 0));
+  let inp = document.getElementById('lpCashActual'), el = document.getElementById('lpDiff');
+  if(!inp || !el) return;
+  let raw = inp.value;
+  if(raw === ''){ el.textContent = '-'; el.className = 'font-bold'; return; }
+  let d = r2(Number(raw) - exp);
+  el.textContent = d === 0 ? 'Barabar ✅' : (d < 0 ? 'Short Rs ' + n0(-d) : 'Izafi Rs ' + n0(d));
+  el.className = 'font-bold ' + (d === 0 ? 'text-green-700' : (d < 0 ? 'text-red-600' : 'text-amber-600'));
+}
+function lpSheetHtml(p){
+  let lines = lpLines(p.id), open = p.status === 'open';
+  let dl = lines.filter(l => l.kind === 'delivery'), rc = lines.filter(l => l.kind === 'recovery');
+  let exp = r2(lines.reduce((a, l) => a + Number(l.recv_cash || 0), 0));
+  let walByBank = {};
+  lines.forEach(l => { if(Number(l.recv_wallet || 0) > 0){ let b = DATA.banks.find(x => String(x.id) === String(l.wallet_bank_id)); let k = b ? b.name : 'Bank chuna nahi'; walByBank[k] = r2((walByBank[k] || 0) + Number(l.recv_wallet)); } });
+  let walTxt = Object.keys(walByBank).map(k => esc(k) + ': Rs ' + n0(walByBank[k])).join(' | ') || '-';
+  let hdrIn = (label, field, val) => '<div><label class="text-[10px] font-bold text-slate-500">' + label + '</label><input class="input !py-1 !text-sm" ' + (open ? '' : 'disabled ') + 'value="' + esc(val || '') + '" onchange="lpSetHdr(\'' + field + '\', this.value)"></div>';
+  let badge = open ? '<span class="px-2 py-1 rounded-lg bg-green-100 text-green-800 text-xs font-bold">KHULI</span>' : '<span class="px-2 py-1 rounded-lg bg-slate-200 text-slate-700 text-xs font-bold">BAND</span>';
+  let recon = open
+    ? '<div class="grid sm:grid-cols-3 gap-3 items-end"><div><div class="text-[11px] text-slate-500">Sheet ka kul Cash</div><div class="text-xl font-bold">Rs ' + n0(exp) + '</div></div>' +
+      '<div><label class="text-[11px] font-bold text-slate-500">Supplier ne asal cash diya (Rs)</label><input id="lpCashActual" type="number" min="0" class="input" oninput="lpDiffUpdate()" placeholder="0"></div>' +
+      '<div><div class="text-[11px] text-slate-500">Farq</div><div id="lpDiff" class="font-bold">-</div></div></div>' +
+      '<input id="lpCloseNote" class="input mt-3" placeholder="Short / izafi ki wajah ya note (record mein rahega)">' +
+      '<button onclick="lpClose()" class="btn-green mt-3">✅ Receive & Close Load Pass</button>'
+    : '<div class="grid sm:grid-cols-4 gap-3"><div><div class="text-[11px] text-slate-500">Sheet ka Cash</div><div class="font-bold">Rs ' + n0(p.cash_expected) + '</div></div><div><div class="text-[11px] text-slate-500">Asal Cash</div><div class="font-bold">Rs ' + n0(p.cash_actual) + '</div></div><div><div class="text-[11px] text-slate-500">Farq</div><div class="font-bold ' + (Number(p.cash_diff) === 0 ? 'text-green-700' : (Number(p.cash_diff) < 0 ? 'text-red-600' : 'text-amber-600')) + '">' + (Number(p.cash_diff) === 0 ? 'Barabar' : (Number(p.cash_diff) < 0 ? 'Short Rs ' + n0(-p.cash_diff) : 'Izafi Rs ' + n0(p.cash_diff))) + '</div></div><div><div class="text-[11px] text-slate-500">Band hua</div><div class="font-bold text-sm">' + esc(p.closed_at ? new Date(p.closed_at).toLocaleString() : '') + '</div></div></div>' + (p.close_note ? '<div class="text-xs mt-2 p-2 bg-slate-50 rounded-lg">📝 ' + esc(p.close_note) + '</div>' : '');
+  return '<div class="card p-5 mb-4"><div class="flex flex-wrap items-center justify-between gap-2 mb-3"><div class="flex items-center gap-3"><button onclick="lpGo(\'list\')" class="px-3 py-1.5 border rounded-lg text-sm">← List</button><h2 class="text-lg font-bold">' + esc(p.pass_no) + '</h2>' + badge + '<span class="text-xs text-slate-500">' + esc(p.pass_date || '') + '</span></div>' +
+    '<div class="flex flex-wrap gap-2"><button onclick="lpPdfSummary(\'' + p.id + '\')" class="px-3 py-1.5 bg-slate-800 text-white rounded-lg text-xs font-bold">📦 Item-wise Summary (PDF)</button><button onclick="lpPdfSheet(\'' + p.id + '\')" class="px-3 py-1.5 bg-slate-800 text-white rounded-lg text-xs font-bold">🖨️ Sheet (PDF)</button>' +
+    (open ? '<button onclick="lpGo(\'add\')" class="px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-bold">➕ Bill jodein</button>' + (LOGGED_IN_STAFF ? '' : '<button onclick="lpDeletePass(\'' + p.id + '\')" class="px-3 py-1.5 bg-red-600 text-white rounded-lg text-xs font-bold">🗑 Delete</button>') : '') + '</div></div>' +
+    '<div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3"><div><label class="text-[10px] font-bold text-slate-500">Supplier</label><div class="font-semibold py-1.5">' + esc(p.supplier_name || '-') + '</div></div>' + hdrIn('Helper', 'helper_name', p.helper_name) + hdrIn('Driver', 'driver_name', p.driver_name) + hdrIn('Van No', 'van_no', p.van_no) + '</div></div>' +
+    lpTableHtml('📦 Delivery', dl, open) + lpTableHtml('💰 Recovery', rc, open) +
+    '<div class="card p-5"><div class="text-xs text-slate-500 mb-2">Wallet / Bank wasooli: ' + walTxt + '</div>' + recon + '</div>';
+}
+function lpListHtml(){
+  let q = (LP.q || '').toLowerCase();
+  let rows = DATA.load_passes.filter(p => (!LP.status || p.status === LP.status) && (!q || ((p.pass_no || '') + ' ' + (p.supplier_name || '') + ' ' + (p.van_no || '')).toLowerCase().includes(q))).map(p => {
+    let ls = lpLines(p.id), d = ls.filter(l => l.kind === 'delivery').length, r = ls.filter(l => l.kind === 'recovery').length;
+    let cash = ls.reduce((a, l) => a + Number(l.recv_cash || 0), 0), wal = ls.reduce((a, l) => a + Number(l.recv_wallet || 0), 0);
+    return '<tr class="border-b hover:bg-slate-50"><td class="p-3 font-bold">' + esc(p.pass_no) + '</td><td class="p-3 text-xs">' + esc(p.pass_date || '') + '</td><td class="p-3">' + esc(p.supplier_name || '-') + '<div class="text-[11px] text-slate-400">' + esc([p.van_no, p.driver_name].filter(Boolean).join(' | ')) + '</div></td><td class="p-3 text-center">' + d + '</td><td class="p-3 text-center">' + r + '</td><td class="p-3 text-right">' + n0(cash) + '</td><td class="p-3 text-right">' + n0(wal) + '</td><td class="p-3 text-center">' + (p.status === 'closed' ? '<span class="text-xs px-2 py-1 rounded bg-slate-200">Band</span>' + (Number(p.cash_diff) ? '<div class="text-[10px] ' + (p.cash_diff < 0 ? 'text-red-600' : 'text-amber-600') + '">' + (p.cash_diff < 0 ? 'Short ' + n0(-p.cash_diff) : 'Izafi ' + n0(p.cash_diff)) + '</div>' : '') : '<span class="text-xs px-2 py-1 rounded bg-green-100 text-green-800">Khuli</span>') + '</td><td class="p-3"><button onclick="lpGo(\'sheet\', \'' + p.id + '\')" class="px-3 py-1 bg-blue-600 text-white rounded text-xs font-bold">' + (p.status === 'closed' ? 'Dekhein' : 'Kholein') + '</button></td></tr>';
+  }).join('') || '<tr><td colspan="9" class="p-8 text-center text-slate-400">Abhi koi Load Pass nahi</td></tr>';
+  return '<div class="flex flex-wrap items-center justify-between gap-3 mb-4"><div class="flex gap-2"><input id="lpSearch" class="input !w-56" placeholder="🔍 pass no / supplier / van" value="' + esc(LP.q) + '" oninput="LP.q=this.value; renderView();"><select class="input !w-32" onchange="LP.status=this.value; renderView();"><option value="">Sab</option><option value="open"' + (LP.status === 'open' ? ' selected' : '') + '>Khuli</option><option value="closed"' + (LP.status === 'closed' ? ' selected' : '') + '>Band</option></select></div><button onclick="lpGo(\'new\')" class="btn-green !w-auto px-5">➕ Naya Load Pass</button></div>' +
+    '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-left">Pass</th><th class="p-3 text-left">Date</th><th class="p-3 text-left">Supplier / Van</th><th class="p-3">Delivery</th><th class="p-3">Recovery</th><th class="p-3 text-right">Cash</th><th class="p-3 text-right">Wallet</th><th class="p-3">Status</th><th class="p-3"></th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+function renderLoadPassView(v){
+  LP.returnFrom = null;
+  if(LP.mode === 'sheet'){ let p = lpPass(LP.id); if(!p){ LP.mode = 'list'; } else { v.innerHTML = lpSheetHtml(p); lpDiffUpdate(); return; } }
+  if(LP.mode === 'new'){
+    let sup = lpSuppliers();
+    v.innerHTML = '<div class="card p-5 mb-4"><div class="flex items-center gap-3 mb-3"><button onclick="lpGo(\'list\')" class="px-3 py-1.5 border rounded-lg text-sm">← List</button><h2 class="text-lg font-bold">Naya Load Pass (' + padNo('LP-', nextLpNo()) + ')</h2></div>' +
+      '<div class="grid sm:grid-cols-2 lg:grid-cols-5 gap-3"><div><label class="text-[10px] font-bold text-slate-500">Supplier *</label><select id="lpSupplier" class="input" onchange="LP.hdr.supplier=this.value"><option value="">— Supplier chunein —</option>' + sup.map(s => '<option value="' + s.id + '"' + (String(s.id) === String(LP.hdr.supplier) ? ' selected' : '') + '>' + esc(s.name) + '</option>').join('') + '</select></div>' +
+      '<div><label class="text-[10px] font-bold text-slate-500">Helper</label><input id="lpHelper" class="input" placeholder="Helper ka naam" value="' + esc(LP.hdr.helper || '') + '" oninput="LP.hdr.helper=this.value"></div><div><label class="text-[10px] font-bold text-slate-500">Driver</label><input id="lpDriver" class="input" placeholder="Driver ka naam" value="' + esc(LP.hdr.driver || '') + '" oninput="LP.hdr.driver=this.value"></div><div><label class="text-[10px] font-bold text-slate-500">Van No</label><input id="lpVan" class="input" placeholder="Van number" value="' + esc(LP.hdr.van || '') + '" oninput="LP.hdr.van=this.value"></div><div><label class="text-[10px] font-bold text-slate-500">Tareekh</label><input id="lpDate" type="date" class="input" value="' + esc(LP.hdr.date || todayStr()) + '" onchange="LP.hdr.date=this.value"></div></div></div>' +
+      lpPickHtml() + '<div class="sticky bottom-2"><button onclick="lpCreate()" class="btn-green">🚚 Load Pass banayein (' + lpSelCount() + ' bill chune)</button></div>';
+    return;
+  }
+  if(LP.mode === 'add'){
+    let p = lpPass(LP.id);
+    v.innerHTML = '<div class="card p-5 mb-4"><div class="flex items-center gap-3"><button onclick="lpGo(\'sheet\')" class="px-3 py-1.5 border rounded-lg text-sm">← Wapas</button><h2 class="text-lg font-bold">' + esc(p ? p.pass_no : '') + ' mein bill jodein</h2></div></div>' + lpPickHtml() +
+      '<div class="sticky bottom-2"><button onclick="lpAddLines()" class="btn-green">➕ Load Pass mein jodein (' + lpSelCount() + ' bill chune)</button></div>';
+    return;
+  }
+  v.innerHTML = lpListHtml();
+}
+
+// ---- Receive & Close ----
+async function lpClose(){
+  let p = lpPass(LP.id);
+  if(!p || p.status === 'closed') return;
+  let raw = document.getElementById('lpCashActual').value;
+  if(raw === '') return alert('Supplier ne asal cash kitna diya, wo raqam likhein (0 bhi likh sakte hain).');
+  let actual = Number(raw), note = (document.getElementById('lpCloseNote').value || '').trim();
+  let fl = await supa.from('load_pass_lines').select('*').eq('pass_id', p.id);
+  if(fl.error) return alert('Lines load nahi huin: ' + fl.error.message);
+  let lines = fl.data || [];
+  let expected = r2(lines.reduce((a, l) => a + Number(l.recv_cash || 0), 0));
+  for(let l of lines){ if(Number(l.recv_wallet || 0) > 0 && !l.wallet_bank_id) return alert(l.invoice_no + ': wallet ki raqam hai lekin Wallet / Bank chuna nahi.'); }
+  // har invoice ka taaza baqi (taake zyada receive na ho)
+  let ex = {};
+  for(let cid of [...new Set(lines.map(l => l.customer_id))]) ex[cid] = await loadCustExtras(cid);
+  for(let l of lines){
+    let got = r2(Number(l.recv_cash || 0) + Number(l.recv_wallet || 0));
+    if(got <= 0) continue;
+    let inv = computeCustInvoices(l.customer_id, ex[l.customer_id]).find(i => i.inv === l.invoice_no);
+    let rem = inv ? inv.remaining : 0;
+    if(got > rem + 0.5) return alert(l.invoice_no + ': mili hui raqam Rs ' + n0(got) + ' hai lekin invoice ka baqi sirf Rs ' + n0(rem) + ' hai.');
+  }
+  let diff = r2(actual - expected);
+  if(diff !== 0 && !note && !confirm('Cash ' + (diff < 0 ? 'short Rs ' + n0(-diff) : 'izafi Rs ' + n0(diff)) + ' hai aur wajah nahi likhi. Phir bhi band karein?')) return;
+  if(!confirm(p.pass_no + ' band karein?\nPayments customers ke ledger mein invoice ke against likh di jayengi aur Load Pass record ban kar badal nahi sakega.')) return;
+  let lock = await supa.from('load_passes').update({ status: 'closing' }).eq('id', p.id).in('status', ['open', 'closing']).select('id');
+  if(lock.error || !lock.data || !lock.data.length) return alert('Ye Load Pass pehle se band ho chuka hai.');
+  try {
+    let uid = await getUserId(), today = todayStr();
+    let have = await supa.from('customer_ledger').select('id').eq('ref_type', 'load_pass').eq('ref_id', p.id).limit(1);
+    if(have.error) throw have.error;
+    if(!have.data || !have.data.length){
+      let rows = [];
+      lines.forEach(l => {
+        let base = { user_id: uid, customer_id: l.customer_id, date: today, type: 'payment', bill_no: l.invoice_no, debit: 0, ref_type: 'load_pass', ref_id: p.id };
+        if(Number(l.recv_cash || 0) > 0) rows.push(Object.assign({}, base, { bank_id: null, credit: Number(l.recv_cash), description: 'Load Pass ' + p.pass_no + ' (cash) ' + (p.supplier_name || '') }));
+        if(Number(l.recv_wallet || 0) > 0) rows.push(Object.assign({}, base, { bank_id: l.wallet_bank_id, credit: Number(l.recv_wallet), description: 'Load Pass ' + p.pass_no + ' (wallet) ' + (p.supplier_name || '') }));
+      });
+      if(rows.length){ let li = await supa.from('customer_ledger').insert(rows); if(li.error) throw li.error; }
+    }
+    let u1 = await supa.from('load_pass_lines').update({ is_open: false, updated_at: new Date().toISOString() }).eq('pass_id', p.id);
+    if(u1.error) throw u1.error;
+    let u2 = await supa.from('load_passes').update({ status: 'closed', closed_at: new Date().toISOString(), closed_by: AUTH_UID, cash_expected: expected, cash_actual: actual, cash_diff: diff, close_note: note || null }).eq('id', p.id);
+    if(u2.error) throw u2.error;
+  } catch(e){
+    await supa.from('load_passes').update({ status: 'open' }).eq('id', p.id).eq('status', 'closing');
+    return alert('Close nahi ho saka: ' + ((e && e.message) || e) + '\nDobara koshish karein.');
+  }
+  CUST_EXTRAS = {};
+  await loadAll();
+  alert('✅ ' + p.pass_no + ' band ho gaya.' + (diff === 0 ? '' : '\nCash ' + (diff < 0 ? 'short Rs ' + n0(-diff) : 'izafi Rs ' + n0(diff)) + ' record mein save ho gaya.'));
+}
+
+// ---- PDFs ----
+function lpHeaderText(p){ return [p.supplier_name && ('Supplier: ' + p.supplier_name), p.van_no && ('Van: ' + p.van_no), p.driver_name && ('Driver: ' + p.driver_name), p.helper_name && ('Helper: ' + p.helper_name), p.pass_date].filter(Boolean).join('   |   '); }
+async function lpPdfSummary(id){
+  let p = lpPass(id); if(!p) return;
+  let dl = lpLines(id).filter(l => l.kind === 'delivery');
+  if(!dl.length) return alert('Is Load Pass mein delivery ka koi bill nahi.');
+  let have = {}; DATA.bills.forEach(b => { have[b.id] = b; });
+  let missing = dl.map(l => l.bill_id).filter(x => x && !have[x]);
+  if(missing.length){ let r = await supa.from('bills').select('*').in('id', missing); (r.data || []).forEach(b => { have[b.id] = b; }); }
+  let agg = {};
+  dl.forEach(l => {
+    let b = have[l.bill_id]; if(!b) return;
+    parseBillItems(b).forEach(i => {
+      let key = i.id || i.name, it = DATA.items.find(x => String(x.id) === String(i.id)) || {};
+      let a = agg[key] = agg[key] || { name: i.name || it.name || '-', per: Number(it.ctn_pcs || i.ctn_pcs || 0), pcs: 0 };
+      a.pcs += Number(i.qty || 0) + Number(i.sch || 0);
+    });
+  });
+  let list = Object.values(agg).sort((a, b) => a.name.localeCompare(b.name));
+  let body = list.map((a, k) => { let ctn = a.per > 1 ? Math.trunc(a.pcs / a.per) : 0; return [k + 1, a.name, ctn || '-', a.per > 1 ? a.pcs - ctn * a.per : a.pcs, a.pcs]; });
+  let totPcs = list.reduce((x, a) => x + a.pcs, 0);
+  openPdf('Load Pass ' + p.pass_no + ' - Item-wise Summary', lpHeaderText(p) + '   |   Bills: ' + dl.length, ['#', 'Item', 'Ctn', 'Pcs', 'Total Pcs'], body, ['', 'TOTAL', '', '', totPcs], [2, 3, 4]);
+}
+function lpPdfSheet(id){
+  let p = lpPass(id); if(!p) return;
+  let lines = lpLines(id).slice().sort((a, b) => (a.kind < b.kind ? 1 : a.kind > b.kind ? -1 : 0));
+  if(!lines.length) return alert('Is Load Pass mein koi bill nahi.');
+  let body = lines.map((l, k) => { let c = lpCust(l.customer_id); return [k + 1, l.invoice_no, c.name || '-', c.area || '', l.kind === 'delivery' ? 'D' : 'R', n0(l.bill_amount), n0(l.recv_cash) === '0' ? '' : n0(l.recv_cash), n0(l.recv_wallet) === '0' ? '' : n0(l.recv_wallet), l.remarks || '']; });
+  let tot = lines.reduce((a, l) => a + Number(l.bill_amount || 0), 0);
+  openPdf('Load Pass ' + p.pass_no + ' - Sheet', lpHeaderText(p) + '   |   D = Delivery, R = Recovery', ['#', 'Invoice', 'Customer', 'Area', 'Type', 'Bill', 'Cash', 'Wallet', 'Remarks'], body, ['', 'TOTAL', '', '', '', n0(tot), '', '', ''], [5, 6, 7]);
 }
 
 function canAccessTab(id){
@@ -2841,6 +3150,8 @@ async function safeLoad(table){
     else if(table==='purchases') res = await supa.from('purchases').select('*, purchase_items(*)').eq('user_id', userId).order('created_at',{ascending:false});
     else if(table==='salesmen') res = await supa.from('salesmen').select('*').eq('user_id', userId).order('name');
     else if(table==='bill_returns') res = await supa.from('bill_returns').select('*').eq('user_id', userId).order('created_at',{ascending:false}).limit(500);
+    else if(table==='load_passes') res = await supa.from('load_passes').select('*').eq('user_id', userId).order('created_at', { ascending: false }).limit(300);
+    else if(table==='load_pass_lines') res = await supa.from('load_pass_lines').select('*').eq('user_id', userId).order('created_at', { ascending: false }).limit(3000);
     else if(table==='brands') res = await supa.from('item_companies').select('*').eq('user_id', userId).order('name');
     else if(table==='routes') res = await supa.from('routes').select('*').eq('user_id', userId).order('name');
     else if(table==='staff_roles') res = await supa.from('staff_roles').select('*').eq('user_id', userId).order('created_at',{ascending:true});
@@ -2873,6 +3184,8 @@ async function loadAll(){
   DATA.staff = await safeLoad('staff');
   DATA.routes = await safeLoad('routes');
   DATA.brands = await safeLoad('brands');
+  DATA.load_passes = await safeLoad('load_passes');
+  DATA.load_pass_lines = await safeLoad('load_pass_lines');
   if(CURRENT_USER_ROLE !== 'super_admin'){
     let ra = await supa.from('client_reports').select('report_key').eq('user_id', await getUserId());
     if(ra.error){ if(/does not exist|schema cache|could not find/i.test(ra.error.message || '')) REPORT_ACCESS_OK = false; }
@@ -3350,6 +3663,8 @@ function renderView(){
     setTimeout(()=>{ let el = document.getElementById('compSearchInput'); if(el){ el.focus(); el.selectionStart = el.selectionEnd = el.value.length; } }, 50);
     return;
   }
+
+  if(curTab==='loadpass'){ renderLoadPassView(v); return; }
 
   // ==================== COMPANIES TAB ====================
   if(curTab==='brands'){
