@@ -2844,6 +2844,54 @@ function lpPdfSheet(id){
   openPdf('Load Pass ' + p.pass_no + ' - Sheet', lpHeaderText(p) + '   |   D = Delivery, R = Recovery', ['#', 'Invoice', 'Customer', 'Area', 'Type', 'Bill', 'Cash', 'Wallet', 'Remarks'], body, ['', 'TOTAL', '', '', '', n0(tot), '', '', ''], [5, 6, 7]);
 }
 
+// ==================== APP INSTALL (home screen par icon) ====================
+let INSTALL_EVT = null;
+function isStandaloneApp(){ try { return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true; } catch(e){ return false; } }
+function installDismissed(){ try { return Number(localStorage.getItem('qnh_install_dismissed') || 0) > Date.now(); } catch(e){ return false; } }
+function installLater(){ try { localStorage.setItem('qnh_install_dismissed', String(Date.now() + 7 * 86400000)); } catch(e){} }
+function installKind(){
+  let ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+  if(isStandaloneApp()) return '';
+  if(/FBAN|FBAV|Instagram|WhatsApp|MicroMessenger|Snapchat|; wv\)|Line\//i.test(ua)) return 'inapp';
+  if(INSTALL_EVT) return 'prompt';
+  if(/iphone|ipad|ipod/i.test(ua)) return 'ios';
+  if(/android/i.test(ua)) return 'android';
+  return '';
+}
+function updateInstallPill(){
+  let el = document.getElementById('installPill');
+  if(!el) return;
+  let k = installKind();
+  if(!k || installDismissed()){ el.classList.add('hidden'); return; }
+  el.textContent = k === 'inapp' ? '📲 Chrome mein kholein' : (k === 'ios' ? '📲 Home Screen par lagayein' : '📲 App install karein');
+  el.classList.remove('hidden');
+}
+function closeInstallHelp(later){
+  let o = document.getElementById('installHelp'); if(o) o.remove();
+  if(later) installLater();
+  updateInstallPill();
+}
+async function installApp(){
+  if(INSTALL_EVT){
+    let ev = INSTALL_EVT; INSTALL_EVT = null;
+    try { await ev.prompt(); let c = await ev.userChoice; if(c && c.outcome === 'dismissed') installLater(); } catch(e){}
+    updateInstallPill();
+    return;
+  }
+  let k = installKind(), steps;
+  if(k === 'inapp') steps = '<b>Ye link kisi app (WhatsApp / Facebook wagaira) ke andar khula hai, yahan install nahi hota.</b><br><br>1. Upar kone mein menu (<b>⋮</b> ya <b>…</b>) dabayein.<br>2. <b>"Open in Chrome"</b> ya <b>"Browser mein kholein"</b> dabayein.<br>3. Phir wahan se is button se install karein.';
+  else if(k === 'ios') steps = '1. <b>Safari</b> mein neeche <b>Share ⬆</b> ka button dabayein.<br>2. Neeche scroll karke <b>"Add to Home Screen"</b> dabayein.<br>3. <b>Add</b> dabayein. Home screen par QNH ka icon aa jayega.';
+  else steps = '1. Chrome ke upar kone mein menu (<b>⋮</b> teen dots) dabayein.<br>2. <b>"Install app"</b> ya <b>"Add to Home screen"</b> dabayein.<br>3. <b>Install</b> dabayein. Home screen par QNH ka icon aa jayega.';
+  let o = document.createElement('div');
+  o.id = 'installHelp';
+  o.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:10002;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:14px';
+  o.innerHTML = '<div style="background:#fff;border-radius:16px;max-width:420px;width:100%;padding:18px;font-size:14px;line-height:1.55"><div style="font-weight:800;font-size:16px;margin-bottom:8px">📲 App ka icon lagayein</div>' + steps +
+    '<div style="display:flex;gap:8px;margin-top:14px"><button type="button" onclick="closeInstallHelp(false)" style="flex:1;padding:10px;border-radius:12px;background:#15803d;color:#fff;font-weight:700">Samajh gaya</button><button type="button" onclick="closeInstallHelp(true)" style="flex:1;padding:10px;border-radius:12px;border:1px solid #cbd5e1;font-weight:700">Baad mein</button></div></div>';
+  document.body.appendChild(o);
+}
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); INSTALL_EVT = e; updateInstallPill(); });
+window.addEventListener('appinstalled', () => { INSTALL_EVT = null; updateInstallPill(); });
+
 function canAccessTab(id){
   if(!LOGGED_IN_STAFF) return true;
   if(id === 'staff_mgmt' || id === 'routes') return false;
@@ -2865,7 +2913,7 @@ async function seedDefaultRoles(){
   if(!uid) return;
   let all = PERM_TABS.map(p=>p.id);
   await supa.from('staff_roles').insert([
-    { user_id: uid, name: 'Booker', permissions: ['sale','orders','history','cust'] },
+    { user_id: uid, name: 'Booker', permissions: ['sale','orders','cust'] },
     { user_id: uid, name: 'Accountant', permissions: ['dash','purchase','history','returns','cust','banks','reports','company'] },
     { user_id: uid, name: 'Manager', permissions: all }
   ]);
@@ -3159,6 +3207,7 @@ function renderMainLayout(){
         <header class="flex justify-between items-center mb-6">
           <div class="flex items-center gap-3"><button onclick="toggleMobileMenu()" class="md:hidden w-10 h-10 bg-white border rounded-xl">☰</button><h1 id="pageTitle" class="text-2xl font-bold">Dashboard</h1></div>
           <div class="flex items-center gap-2 md:gap-4 flex-wrap justify-end">
+            <span id="installPill" onclick="installApp()" title="App ka icon home screen par lagayein" class="hidden text-[11px] md:text-xs font-bold bg-green-100 text-green-900 border border-green-300 rounded-xl px-2.5 py-1.5 cursor-pointer"></span>
             <span id="pendTodayBox" onclick="if(canAccessTab('orders')) openTab('orders')" title="Aaj ke pending orders ki total value" class="hidden text-[11px] md:text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300 rounded-xl px-2.5 py-1.5 cursor-pointer"></span>
             <span id="headerUser" class="text-sm font-semibold text-slate-700">${headerTitle}</span>
             <button onclick="handleLogout()" class="bg-slate-900 text-white px-4 py-2 rounded-xl text-xs font-bold hover:bg-slate-800">Log out</button>
@@ -3335,6 +3384,7 @@ function renderView(){
   if(!v) return;
   installViewMorph(v);
   updatePendTodayBox();
+  updateInstallPill();
 
   if(LOGGED_IN_STAFF && !canAccessTab(curTab)){
     v.innerHTML = '<div class="card p-10 text-center"><div class="text-4xl mb-3">🔒</div><h3 class="font-bold text-lg mb-1">Access Nahi Hai</h3><p class="text-sm text-slate-500">Aap ke role ko koi tab assign nahi hua. Apne owner se rabta karein.</p></div>';
