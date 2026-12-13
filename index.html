@@ -2469,7 +2469,7 @@ async function savePriorReceived(inv, val){
 }
 
 // ==================== LOAD PASS (Batch 9 / Hissa 1) ====================
-let LP = { hdr: {}, mode: 'list', id: null, sel: { deliv: {}, recov: {} }, q: '', qr: '', from: '', status: '', returnFrom: null, adj: null, adjLoading: false };
+let LP = { pick: { deliv: false, recov: false }, hdr: {}, mode: 'list', id: null, sel: { deliv: {}, recov: {} }, q: '', qr: '', from: '', status: '', returnFrom: null, adj: null, adjLoading: false };
 const n0 = n => Math.round(Number(n || 0)).toLocaleString();
 const todayStr = () => { let d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
 function lpIsSupplierRole(st){ let r = findRoleForStaff(st); return !!r && String(r.name || '').trim().toLowerCase() === 'supplier'; }
@@ -2504,13 +2504,14 @@ function lpEnsureAdj(){
 function lpGo(mode, id){
   LP.mode = mode; if(id !== undefined) LP.id = id;
   if(mode === 'new') LP.hdr = {};
+  LP.pick = { deliv: false, recov: false };
   if(mode === 'new' || mode === 'add'){ LP.sel = { deliv: {}, recov: {} }; LP.q = ''; LP.qr = ''; if(!LP.from) LP.from = (() => { let d = new Date(); d.setDate(d.getDate() - 30); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })(); LP.adj = null; lpEnsureAdj(); }
   renderView();
 }
 function lpSelAll(kind, on){ ((LP.visible || {})[kind] || []).forEach(k => { if(on) LP.sel[kind][k] = true; else delete LP.sel[kind][k]; }); renderView(); }
 function lpTog(kind, key, on){ if(on) LP.sel[kind][key] = true; else delete LP.sel[kind][key]; renderView(); }
 
-function lpPickHtml(){
+function lpPickParts(){
   let q = (LP.q || '').toLowerCase(), qr = (LP.qr || '').toLowerCase();
   let fromD = LP.from ? new Date(LP.from + 'T00:00:00') : null;
   let allD = lpPendingDelivery();
@@ -2528,9 +2529,66 @@ function lpPickHtml(){
   let rRows = !LP.adj ? '<tr><td colspan="6" class="p-6 text-center text-slate-400">Load ho raha hai...</td></tr>' : (rl.map(i => '<tr class="border-b cursor-pointer ' + (LP.sel.recov[i.inv] ? 'bg-green-50' : '') + '" onclick="lpTog(\'recov\', \'' + esc(i.inv) + '\', ' + (LP.sel.recov[i.inv] ? 'false' : 'true') + ')"><td class="p-2.5"><input type="checkbox" class="w-5 h-5" onclick="event.stopPropagation()" ' + (LP.sel.recov[i.inv] ? 'checked ' : '') + 'onchange="lpTog(\'recov\', \'' + esc(i.inv) + '\', this.checked)"></td><td class="p-2.5 font-mono text-xs">' + esc(i.inv) + '</td><td class="p-2.5 text-xs">' + esc(i.date || '') + '</td><td class="p-2.5">' + esc(lpCust(i.customer_id).name || '-') + '</td><td class="p-2.5 text-xs">' + esc(lpCust(i.customer_id).area || '') + '</td><td class="p-2.5 text-right font-bold text-red-600">' + n0(i.remaining) + '</td></tr>').join('') || '<tr><td colspan="6" class="p-6 text-center text-slate-400">Koi baqi invoice nahi mila</td></tr>');
   LP.visible.recov = rl.map(i => i.inv);
   let th = '<thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-2.5 w-10"></th><th class="p-2.5 text-left">Invoice</th><th class="p-2.5 text-left">Date</th><th class="p-2.5 text-left">Customer</th><th class="p-2.5 text-left">Area</th><th class="p-2.5 text-right">Raqam</th></tr></thead>';
-  return '<div class="card p-0 overflow-auto mb-4"><div class="p-3 font-bold text-sm border-b bg-slate-50 flex flex-wrap gap-2 items-center justify-between"><span>📦 Delivery ke bills <span class="text-xs font-normal text-slate-500">(finalized, abhi kisi Load Pass mein nahi)</span></span><span class="flex flex-wrap gap-2 items-center"><input id="lpQ" class="input !py-1 !text-xs !w-44" placeholder="🔍 invoice / customer" value="' + esc(LP.q) + '" oninput="LP.q=this.value; renderView();"><span class="text-[11px] font-normal text-slate-500">Se tareekh:</span><input id="lpFrom" type="date" class="input !py-1 !text-xs !w-36" value="' + esc(LP.from) + '" onchange="LP.from=this.value; renderView();"><button onclick="LP.from=\'\'; renderView();" class="text-[11px] px-2 py-1 border rounded font-normal">Date hatayein</button><button onclick="lpSelAll(\'deliv\', true)" class="text-[11px] px-2 py-1 bg-slate-800 text-white rounded">Sab chunein</button><button onclick="lpSelAll(\'deliv\', false)" class="text-[11px] px-2 py-1 border rounded font-normal">Hataein</button></span></div><table class="w-full text-sm">' + th + '<tbody>' + dRows + '</tbody></table></div>' +
-    '<div class="card p-0 overflow-auto mb-4"><div class="p-3 font-bold text-sm border-b bg-slate-50 flex flex-wrap gap-2 items-center justify-between"><span>💰 Recovery ke bills <span class="text-xs font-normal text-slate-500">(purane baqi invoices)</span></span><span class="flex flex-wrap gap-2 items-center"><input id="lpQr" class="input !py-1 !text-xs !w-52" placeholder="🔍 invoice / customer / area" value="' + esc(LP.qr) + '" oninput="LP.qr=this.value; renderView();"><button onclick="lpSelAll(\'recov\', true)" class="text-[11px] px-2 py-1 bg-slate-800 text-white rounded">Sab chunein</button><button onclick="lpSelAll(\'recov\', false)" class="text-[11px] px-2 py-1 border rounded font-normal">Hataein</button></span></div><table class="w-full text-sm">' + th + '<tbody>' + rRows + '</tbody></table></div>';
+  let dCard = '<div class="card p-0 overflow-auto mb-4"><div class="p-3 font-bold text-sm border-b bg-slate-50 flex flex-wrap gap-2 items-center justify-between"><span>📦 Delivery ke bills <span class="text-xs font-normal text-slate-500">(finalized, abhi kisi Load Pass mein nahi)</span></span><span class="flex flex-wrap gap-2 items-center"><input id="lpQ" class="input !py-1 !text-xs !w-44" placeholder="🔍 invoice / customer" value="' + esc(LP.q) + '" oninput="LP.q=this.value; renderView();"><span class="text-[11px] font-normal text-slate-500">Se tareekh:</span><input id="lpFrom" type="date" class="input !py-1 !text-xs !w-36" value="' + esc(LP.from) + '" onchange="LP.from=this.value; renderView();"><button onclick="LP.from=\'\'; renderView();" class="text-[11px] px-2 py-1 border rounded font-normal">Date hatayein</button><button onclick="lpSelAll(\'deliv\', true)" class="text-[11px] px-2 py-1 bg-slate-800 text-white rounded">Sab chunein</button><button onclick="lpSelAll(\'deliv\', false)" class="text-[11px] px-2 py-1 border rounded font-normal">Hataein</button></span></div><table class="w-full text-sm">' + th + '<tbody>' + dRows + '</tbody></table></div>';
+  let rCard = '<div class="card p-0 overflow-auto mb-4"><div class="p-3 font-bold text-sm border-b bg-slate-50 flex flex-wrap gap-2 items-center justify-between"><span>💰 Recovery ke bills <span class="text-xs font-normal text-slate-500">(purane baqi invoices)</span></span><span class="flex flex-wrap gap-2 items-center"><input id="lpQr" class="input !py-1 !text-xs !w-52" placeholder="🔍 invoice / customer / area" value="' + esc(LP.qr) + '" oninput="LP.qr=this.value; renderView();"><button onclick="lpSelAll(\'recov\', true)" class="text-[11px] px-2 py-1 bg-slate-800 text-white rounded">Sab chunein</button><button onclick="lpSelAll(\'recov\', false)" class="text-[11px] px-2 py-1 border rounded font-normal">Hataein</button></span></div><table class="w-full text-sm">' + th + '<tbody>' + rRows + '</tbody></table></div>';
+  return { d: dCard, r: rCard };
 }
+function lpPickHtml(){ let p = lpPickParts(); return p.d + p.r; }
+function lpSelectedHtml(kind){
+  let keys = Object.keys(LP.sel[kind]);
+  if(!keys.length) return '<div class="p-5 text-center text-sm text-slate-400">Abhi koi bill nahi chuna. <b>"Sales History se bills upload karein"</b> dabayein, ya <b>"Yahan dhoondein"</b>.</div>';
+  let open = (kind === 'recov' && LP.adj) ? lpAllOpenInvoices() : [];
+  let rows = keys.map(k => {
+    let b = kind === 'deliv' ? DATA.bills.find(x => String(x.id) === String(k)) : null;
+    let i = kind === 'recov' ? open.find(x => x.inv === k) : null;
+    let inv = b ? b.invoice_no : k, cid = b ? b.customer_id : (i ? i.customer_id : null), amt = b ? b.total_amount : (i ? i.remaining : 0);
+    return '<tr class="border-b"><td class="p-2.5 font-mono text-xs">' + esc(inv) + '</td><td class="p-2.5">' + esc(cid ? (lpCust(cid).name || '-') : '-') + '</td><td class="p-2.5 text-xs">' + esc(cid ? (lpCust(cid).area || '') : '') + '</td><td class="p-2.5 text-right font-bold">' + (amt ? n0(amt) : '-') + '</td><td class="p-2.5 text-right"><button onclick="lpTog(\'' + kind + '\', \'' + esc(k) + '\', false)" class="px-2 py-1 bg-red-500 text-white rounded text-[11px] font-bold">✕</button></td></tr>';
+  }).join('');
+  return '<div class="overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-100 text-[11px] text-slate-600"><tr><th class="p-2.5 text-left">Invoice</th><th class="p-2.5 text-left">Customer</th><th class="p-2.5 text-left">Area</th><th class="p-2.5 text-right">Raqam</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+function lpSectionHtml(kind){
+  let parts = lpPickParts(), isD = kind === 'deliv', n = Object.keys(LP.sel[kind]).length;
+  return '<div class="card p-0 mb-4 overflow-hidden"><div class="p-3 border-b bg-slate-50 flex flex-wrap items-center justify-between gap-2"><b>' + (isD ? '📦 Delivery' : '💰 Recovery') + ' <span class="text-xs font-normal text-slate-500">(' + n + ' bill)</span></b>' +
+    '<span class="flex flex-wrap gap-2"><button onclick="lpUploadFromHistory()" class="px-3 py-1.5 bg-green-700 text-white rounded-lg text-xs font-bold">📤 Sales History se bills upload karein</button>' +
+    '<button onclick="LP.pick.' + kind + ' = !LP.pick.' + kind + '; renderView();" class="px-3 py-1.5 border rounded-lg text-xs font-bold">' + (LP.pick[kind] ? '▲ Band karein' : '🔍 Yahan dhoondein') + '</button></span></div>' +
+    lpSelectedHtml(kind) + (LP.pick[kind] ? '<div class="p-3 border-t bg-slate-50">' + (isD ? parts.d : parts.r) + '</div>' : '') + '</div>';
+}
+function lpUploadFromHistory(){ openTab('history'); }
+function lpDupInv(lines){ let seen = {}, dup = []; lines.forEach(l => { if(seen[l.invoice_no]) dup.push(l.invoice_no); seen[l.invoice_no] = true; }); return dup; }
+// Sales History se tick kiye hue bills ko Load Pass ke Delivery ya Recovery mein bhejo
+async function lpSendFromHistory(kind){
+  let ids = [...document.querySelectorAll('.inv-checkbox:checked')].map(cb => cb.value);
+  if(!ids.length) return alert('Pehle Sales History mein bills par tick lagayein.');
+  if(LP.mode !== 'new' && LP.mode !== 'add'){
+    LP.mode = 'new'; LP.id = null; LP.hdr = {}; LP.sel = { deliv: {}, recov: {} }; LP.q = ''; LP.qr = ''; LP.adj = null; LP.pick = { deliv: false, recov: false };
+    if(!LP.from) { let d = new Date(); d.setDate(d.getDate() - 30); LP.from = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+  }
+  if(LP.mode === 'add'){ let p = lpPass(LP.id); if(!p || p.status !== 'open'){ LP.mode = 'list'; return alert('Ye Load Pass band hai.'); } }
+  if(!LP.adj){ let r = await supa.from('invoice_adjustments').select('*'); LP.adj = r.error ? [] : (r.data || []); }
+  let bills = ids.map(id => DATA.bills.find(b => String(b.id) === String(id))).filter(Boolean);
+  let skipped = [], added = 0;
+  if(kind === 'deliv'){
+    let free = new Set(lpPendingDelivery().map(b => String(b.id)));
+    bills.forEach(b => {
+      if(!free.has(String(b.id))) skipped.push(b.invoice_no + ' (pehle se kisi Load Pass mein ya deliver ho chuka)');
+      else if(LP.sel.recov[b.invoice_no]) skipped.push(b.invoice_no + ' (Recovery mein chuna hua hai)');
+      else { LP.sel.deliv[b.id] = true; added++; }
+    });
+  } else {
+    let open = lpAllOpenInvoices();
+    bills.forEach(b => {
+      let i = open.find(x => x.inv === b.invoice_no);
+      if(!i) skipped.push(b.invoice_no + ' (is ka baqi nahi)');
+      else if(lpInOpenPass(b.invoice_no)) skipped.push(b.invoice_no + ' (pehle se kisi khuli Load Pass mein)');
+      else if(LP.sel.deliv[b.id]) skipped.push(b.invoice_no + ' (Delivery mein chuna hua hai)');
+      else { LP.sel.recov[i.inv] = true; added++; }
+    });
+  }
+  if(skipped.length) alert(skipped.length + ' bill shaamil nahi hue:\n' + skipped.join('\n'));
+  if(!added && skipped.length) return;
+  openTab('loadpass');
+}
+
 function lpSelCount(){ return Object.keys(LP.sel.deliv).length + Object.keys(LP.sel.recov).length; }
 function lpBuildLines(passId, uid){
   let rows = [], open = LP.adj ? lpAllOpenInvoices() : [];
@@ -2549,6 +2607,8 @@ async function lpCreate(){
   if(!sup) return alert('Supplier chunein.');
   if(!lpSelCount()) return alert('Kam az kam ek bill chunein.');
   let uid = await getUserId(), st = DATA.staff.find(x => String(x.id) === String(sup)), val = id => (document.getElementById(id).value || '').trim();
+  let dupInv = lpDupInv(lpBuildLines('x', uid));
+  if(dupInv.length) return alert('Ye bill Delivery aur Recovery dono mein hai: ' + dupInv.join(', '));
   let pass = { user_id: uid, pass_no: padNo('LP-', nextLpNo()), pass_date: val('lpDate') || todayStr(), supplier_staff_id: sup, supplier_name: st ? st.name : '', helper_name: val('lpHelper'), driver_name: val('lpDriver'), van_no: val('lpVan'), status: 'open' };
   let r = await supa.from('load_passes').insert([pass]).select('id');
   if(r.error || !r.data || !r.data[0]) return alert(lpErr(r.error || 'Load Pass nahi bana'));
@@ -2562,7 +2622,10 @@ async function lpAddLines(){
   let p = lpPass(LP.id);
   if(!p || p.status !== 'open') return alert('Ye Load Pass band hai.');
   if(!lpSelCount()) return alert('Kam az kam ek bill chunein.');
-  let lr = await supa.from('load_pass_lines').insert(lpBuildLines(p.id, await getUserId()));
+  let addRows = lpBuildLines(p.id, await getUserId());
+  let dupAdd = lpDupInv(addRows.concat(lpLines(p.id).map(l => ({ invoice_no: l.invoice_no }))));
+  if(dupAdd.length) return alert('Ye bill is Load Pass mein pehle se hai: ' + dupAdd.join(', '));
+  let lr = await supa.from('load_pass_lines').insert(addRows);
   if(lr.error) return alert(lpErr(lr.error));
   LP.mode = 'sheet'; LP.sel = { deliv: {}, recov: {} };
   await loadAll();
@@ -2684,12 +2747,12 @@ function renderLoadPassView(v){
     v.innerHTML = '<div class="card p-5 mb-4"><div class="flex items-center gap-3 mb-3"><button onclick="lpGo(\'list\')" class="px-3 py-1.5 border rounded-lg text-sm">← List</button><h2 class="text-lg font-bold">Naya Load Pass (' + padNo('LP-', nextLpNo()) + ')</h2></div>' +
       '<div class="grid sm:grid-cols-2 lg:grid-cols-5 gap-3"><div><label class="text-[10px] font-bold text-slate-500">Supplier *</label><select id="lpSupplier" class="input" onchange="LP.hdr.supplier=this.value"><option value="">— Supplier chunein —</option>' + sup.map(s => '<option value="' + s.id + '"' + (String(s.id) === String(LP.hdr.supplier) ? ' selected' : '') + '>' + esc(s.name) + '</option>').join('') + '</select></div>' +
       '<div><label class="text-[10px] font-bold text-slate-500">Helper</label><input id="lpHelper" class="input" placeholder="Helper ka naam" value="' + esc(LP.hdr.helper || '') + '" oninput="LP.hdr.helper=this.value"></div><div><label class="text-[10px] font-bold text-slate-500">Driver</label><input id="lpDriver" class="input" placeholder="Driver ka naam" value="' + esc(LP.hdr.driver || '') + '" oninput="LP.hdr.driver=this.value"></div><div><label class="text-[10px] font-bold text-slate-500">Van No</label><input id="lpVan" class="input" placeholder="Van number" value="' + esc(LP.hdr.van || '') + '" oninput="LP.hdr.van=this.value"></div><div><label class="text-[10px] font-bold text-slate-500">Tareekh</label><input id="lpDate" type="date" class="input" value="' + esc(LP.hdr.date || todayStr()) + '" onchange="LP.hdr.date=this.value"></div></div></div>' +
-      lpPickHtml() + '<div class="sticky bottom-2"><button onclick="lpCreate()" class="btn-green">🚚 Load Pass banayein (' + lpSelCount() + ' bill chune)</button></div>';
+      lpSectionHtml('deliv') + lpSectionHtml('recov') + '<div class="sticky bottom-2"><button onclick="lpCreate()" class="btn-green">🚚 Load Pass banayein (' + lpSelCount() + ' bill chune)</button></div>';
     return;
   }
   if(LP.mode === 'add'){
     let p = lpPass(LP.id);
-    v.innerHTML = '<div class="card p-5 mb-4"><div class="flex items-center gap-3"><button onclick="lpGo(\'sheet\')" class="px-3 py-1.5 border rounded-lg text-sm">← Wapas</button><h2 class="text-lg font-bold">' + esc(p ? p.pass_no : '') + ' mein bill jodein</h2></div></div>' + lpPickHtml() +
+    v.innerHTML = '<div class="card p-5 mb-4"><div class="flex items-center gap-3"><button onclick="lpGo(\'sheet\')" class="px-3 py-1.5 border rounded-lg text-sm">← Wapas</button><h2 class="text-lg font-bold">' + esc(p ? p.pass_no : '') + ' mein bill jodein</h2></div></div>' + lpSectionHtml('deliv') + lpSectionHtml('recov') +
       '<div class="sticky bottom-2"><button onclick="lpAddLines()" class="btn-green">➕ Load Pass mein jodein (' + lpSelCount() + ' bill chune)</button></div>';
     return;
   }
@@ -3844,7 +3907,8 @@ function renderView(){
         '<option value="tax" '+(HIST_FILTERS.type==='tax'?'selected':'')+'>Tax Invoice</option>'+
       '</select>'+
     '</div>'+
-    '<div class="mb-3"><button onclick="printSelectedInvoices()" class="bg-slate-900 text-white px-4 py-2 rounded-xl text-xs font-bold shadow hover:bg-slate-800">🖨️ Print Selected Bills</button>'+(LOGGED_IN_STAFF ? '' : ' <button onclick="unfinalizeSelected()" class="bg-amber-600 text-white px-4 py-2 rounded-xl text-xs font-bold shadow hover:bg-amber-700 ml-2">↩ Unfinalize Selected</button>')+'</div>'+
+    ((LP.mode === 'new' || LP.mode === 'add') && canAccessTab('loadpass') ? '<div class="mb-3 p-3 rounded-xl bg-green-50 border border-green-200 text-green-900 text-sm flex flex-wrap items-center justify-between gap-2"><span>🚚 <b>Load Pass</b> ke liye bills par tick lagayein, phir <b>Delivery mein bhejein</b> ya <b>Recovery mein bhejein</b> dabayein.</span><button onclick="openTab(\'loadpass\')" class="px-3 py-1.5 bg-white border rounded-lg text-xs font-bold">← Load Pass par wapas</button></div>' : '')+
+    '<div class="mb-3 flex flex-wrap gap-2"><button onclick="printSelectedInvoices()" class="bg-slate-900 text-white px-4 py-2 rounded-xl text-xs font-bold shadow hover:bg-slate-800">🖨️ Print Selected Bills</button>'+(LOGGED_IN_STAFF ? '' : ' <button onclick="unfinalizeSelected()" class="bg-amber-600 text-white px-4 py-2 rounded-xl text-xs font-bold shadow hover:bg-amber-700">↩ Unfinalize Selected</button>')+(canAccessTab('loadpass') ? ' <button onclick="lpSendFromHistory(\'deliv\')" class="bg-green-700 text-white px-4 py-2 rounded-xl text-xs font-bold shadow hover:bg-green-800">🚚 Delivery mein bhejein</button> <button onclick="lpSendFromHistory(\'recov\')" class="bg-blue-700 text-white px-4 py-2 rounded-xl text-xs font-bold shadow hover:bg-blue-800">💰 Recovery mein bhejein</button>' : '')+'</div>'+
     '<div class="card p-0 overflow-auto"><table class="w-full text-sm"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-3 text-center"><input type="checkbox" onclick="toggleSelectAllInvoices(this)"></th><th class="p-3 text-left">Invoice</th><th class="p-3 text-left">Date</th><th class="p-3 text-left">Booker</th><th class="p-3 text-left">Customer</th><th class="p-3 text-left">Area</th><th class="p-3 text-left">Type</th><th class="p-3 text-left">Amount</th><th class="p-3 text-center">Action</th></tr></thead><tbody>'+billRows+'</tbody></table></div>';
     
     setTimeout(()=>{ 
