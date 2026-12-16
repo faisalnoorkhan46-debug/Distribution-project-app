@@ -2,11 +2,11 @@
 <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>QNH ENTERPRISES - Distribution & Admin Panel</title>
 <link rel="manifest" href="manifest.json">
-<meta name="theme-color" content="#16a34a">
+<meta name="theme-color" content="#0f766e">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="QNH">
-<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-v2-192.png">
 <script src="https://cdn.tailwindcss.com"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
@@ -66,6 +66,7 @@ let USER_TABS=[
   {id:'history',label:'Sales History',icon:'📜'},
   {id:'returns',label:'Returns',icon:'↩️'},
   {id:'loadpass',label:'Load Pass',icon:'🚚'},
+  {id:'supplier',label:'Supplier Load Pass',icon:'📲'},
   {id:'cust',label:'Customers',icon:'👥'},
   {id:'routes',label:'Routes',icon:'🗺️'},
   {id:'staff_mgmt',label:'Staff Management',icon:'🧑‍💻'},
@@ -76,7 +77,7 @@ let USER_TABS=[
   {id:'company',label:'Vendors',icon:'🏢'}
 ];
 
-let TABS = USER_TABS;
+let TABS = USER_TABS.filter(t => t.id !== 'supplier');
 let curTab = 'dash';
 
 // ==================== ROLES & PERMISSIONS ====================
@@ -88,6 +89,7 @@ const PERM_TABS = [
   {id:'history',label:'Sales History',icon:'📜'},
   {id:'returns',label:'Returns',icon:'↩️'},
   {id:'loadpass',label:'Load Pass',icon:'🚚'},
+  {id:'supplier',label:'Supplier Load Pass',icon:'📲'},
   {id:'cust',label:'Customers',icon:'👥'},
   {id:'reports',label:'Reports',icon:'📈'},
   {id:'banks',label:'Banks & Accounts',icon:'🏦'},
@@ -1996,6 +1998,7 @@ async function saveOfflineSnapshot(){
 async function bootOffline(){
   let prof, snap;
   try { prof = await idbGetKv('profile'); snap = await idbGetKv('snapshot'); } catch(e){ return false; }
+  if(prof && prof.staffRow && lpProfIsSupplier(prof)) return await bootOfflineSupplier(prof);
   if(!prof || !prof.staffRow || !snap) return false;
   OFFLINE_MODE = true;
   LOGGED_IN_STAFF = prof.staffRow;
@@ -2132,7 +2135,7 @@ function renderOfflineUi(){
     let pill = 'padding:9px 13px;border-radius:999px;color:#fff;border:0;box-shadow:0 2px 8px rgba(0,0,0,.25);font:inherit;';
     if(offline){
       let t = OFFLINE_SNAP_AT ? new Date(OFFLINE_SNAP_AT).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
-      h += '<span style="' + pill + 'background:#b45309">📴 Offline — order phone mein save honge' + (t ? ' (data: ' + t + ')' : '') + '</span>';
+      h += '<span style="' + pill + 'background:#b45309">📴 Offline — ' + (isSupplier() ? 'entries phone mein save hongi' : 'order phone mein save honge') + (t ? ' (data: ' + t + ')' : '') + '</span>';
     }
     if(OFFLINE_MODE && typeof navigator !== 'undefined' && navigator.onLine){
       h += '<button onclick="leaveOfflineMode()" style="' + pill + 'background:#15803d;cursor:pointer">🔄 Online ho jayein</button>';
@@ -2185,6 +2188,7 @@ async function deleteOfflineOrder(id){
 loadAll = (function(orig){
   return async function(){
     if(OFFLINE_MODE){ try { renderView(); } catch(e){} return; }
+    if(LOGGED_IN_STAFF && isSupplier()){ await supRefresh(); return; }
     let r = await orig.apply(this, arguments);
     if(LOGGED_IN_STAFF){ scheduleSnapshot(); syncOfflineQueue(false); renderOfflineUi(); }
     return r;
@@ -2198,11 +2202,12 @@ loadAll = (function(orig){
     window.addEventListener('online', () => {
       renderOfflineUi();
       if(OFFLINE_MODE){ if(!SALE_ITEMS.length) leaveOfflineMode(); }
+      else if(LOGGED_IN_STAFF && isSupplier()) supRefresh();
       else syncOfflineQueue(false);
     });
     window.addEventListener('offline', () => renderOfflineUi());
     if(typeof document !== 'undefined') document.addEventListener('visibilitychange', () => {
-      if(document.visibilityState === 'visible' && !OFFLINE_MODE && LOGGED_IN_STAFF) syncOfflineQueue(false);
+      if(document.visibilityState === 'visible' && !OFFLINE_MODE && LOGGED_IN_STAFF){ if(isSupplier()) supRefresh(); else syncOfflineQueue(false); }
     });
     setInterval(() => { if(!OFFLINE_MODE && LOGGED_IN_STAFF) syncOfflineQueue(false); }, 60000);
   } catch(e){}
@@ -2892,6 +2897,133 @@ async function installApp(){
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); INSTALL_EVT = e; updateInstallPill(); });
 window.addEventListener('appinstalled', () => { INSTALL_EVT = null; updateInstallPill(); });
 
+// ==================== SUPPLIER (Batch 9 / Hissa 2) ====================
+let SUP = { passes: [], lines: [], banks: [], at: 0, outbox: {}, flushing: false, loading: false, loaded: false, msg: '' };
+function isSupplier(){
+  if(!LOGGED_IN_STAFF) return false;
+  let r = findRoleForStaff(LOGGED_IN_STAFF);
+  return !!r && String(r.name || '').trim().toLowerCase() === 'supplier';
+}
+function supReset(){ SUP = { passes: [], lines: [], banks: [], at: 0, outbox: {}, flushing: false, loading: false, loaded: false, msg: '' }; }
+const supPersistOutbox = async () => { try { await idbSetKv('supOutbox', clone(SUP.outbox)); } catch(e){} };
+const supPersistView = async () => { try { await idbSetKv('supplierView', { passes: SUP.passes, lines: SUP.lines, banks: SUP.banks, at: SUP.at }); } catch(e){} };
+function supOverlay(){ SUP.lines.forEach(l => { let o = SUP.outbox[l.id]; if(o) Object.assign(l, o, o.wallet_bank_id === '' ? { wallet_bank_id: null } : {}); }); }
+async function supLoadLocal(){
+  try {
+    let v = await idbGetKv('supplierView'), o = await idbGetKv('supOutbox');
+    SUP.outbox = o || {};
+    if(v){ SUP.passes = v.passes || []; SUP.lines = v.lines || []; SUP.banks = v.banks || []; SUP.at = v.at || 0; }
+    supOverlay();
+    SUP.loaded = true;
+    return !!v;
+  } catch(e){ return false; }
+}
+function supOnline(){ return !(typeof navigator !== 'undefined' && navigator.onLine === false); }
+async function supRefresh(){
+  if(SUP.loading) return;
+  if(!SUP.loaded) await supLoadLocal();
+  if(!supOnline() || OFFLINE_MODE){ if(curTab === 'supplier') renderView(); return; }
+  SUP.loading = true;
+  try {
+    await supFlush();
+    let r = await withTimeout(supa.rpc('qnh_supplier_view'), 15000);
+    if(r.error){ SUP.msg = /does not exist|schema cache|could not find/i.test(r.error.message || '') ? 'Pehle Supabase mein batch9c.sql chalayein.' : (isNetErr(r.error) ? '' : r.error.message); }
+    else if(r.data){
+      SUP.passes = r.data.passes || []; SUP.lines = r.data.lines || []; SUP.banks = r.data.banks || []; SUP.at = Date.now(); SUP.msg = '';
+      supOverlay();
+      await supPersistView();
+    }
+  } catch(e){ /* internet band: phone wali copy chalti rahe */ }
+  finally { SUP.loading = false; }
+  if(curTab === 'supplier') renderView();
+}
+async function supFlush(){
+  if(SUP.flushing || !supOnline()) return;
+  let ids = Object.keys(SUP.outbox);
+  if(!ids.length) return;
+  SUP.flushing = true;
+  try {
+    let sent = {}; ids.forEach(id => { sent[id] = Object.assign({}, SUP.outbox[id]); });
+    let r = await withTimeout(supa.rpc('qnh_supplier_save', { p_updates: ids.map(id => Object.assign({ id: id }, sent[id])) }), 20000);
+    if(r.error){ if(!isNetErr(r.error)) SUP.msg = r.error.message; return; }
+    let res = r.data || {}, closedAny = false;
+    ids.forEach(id => {
+      let st = res[id];
+      if(st !== 'ok' && st !== 'closed') return;
+      if(st === 'closed') closedAny = true;
+      let cur = SUP.outbox[id] || {};
+      Object.keys(sent[id]).forEach(f => { if(st === 'closed' || cur[f] === sent[id][f]) delete cur[f]; });
+      if(Object.keys(cur).length) SUP.outbox[id] = cur; else delete SUP.outbox[id];
+    });
+    await supPersistOutbox();
+    if(closedAny) alert('Ye Load Pass band ho chuka hai. Kuch entries save nahi huin, list naye sire se aayegi.');
+  } catch(e){ /* internet band: baad mein */ }
+  finally { SUP.flushing = false; }
+}
+function supSet(id, field, value){
+  let l = SUP.lines.find(x => String(x.id) === String(id));
+  if(!l) return;
+  let v = value;
+  if(field === 'recv_cash' || field === 'recv_wallet') v = Math.max(0, Number(value || 0));
+  else if(field === 'remarks') v = String(value || '').trim();
+  else v = value || '';
+  l[field] = (field === 'wallet_bank_id') ? (v || null) : v;
+  if(field === 'recv_wallet' && !(v > 0)){ l.wallet_bank_id = null; SUP.outbox[id] = Object.assign(SUP.outbox[id] || {}, { wallet_bank_id: '' }); }
+  SUP.outbox[id] = Object.assign(SUP.outbox[id] || {}, { [field]: v });
+  supPersistOutbox(); supPersistView();
+  setTimeout(() => { if(curTab === 'supplier') renderView(); }, 250);
+  supFlush().then(() => { if(curTab === 'supplier') renderView(); });
+}
+function supLineHtml(l){
+  let ret = Number(l.return_amount || 0), cash = Number(l.recv_cash || 0), wal = Number(l.recv_wallet || 0);
+  let baqi = r2(Number(l.bill_amount || 0) - ret - cash - wal), pend = !!SUP.outbox[l.id];
+  let bank = wal > 0 ? '<select class="input mt-2" onchange="supSet(\'' + l.id + '\', \'wallet_bank_id\', this.value)"><option value="">Kaun sa wallet / bank?</option>' + SUP.banks.map(b => '<option value="' + b.id + '"' + (String(b.id) === String(l.wallet_bank_id) ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('') + '</select>' : '';
+  return '<div class="card p-4 mb-3"><div class="flex justify-between items-start gap-2"><div><div class="font-mono text-xs font-bold text-slate-500">' + esc(l.invoice_no) + '</div><div class="font-bold">' + esc(l.customer_name || '-') + '</div><div class="text-xs text-slate-400">' + esc(l.area || '') + '</div></div>' +
+    '<div class="text-right"><div class="text-[11px] text-slate-500">Bill</div><div class="font-bold">Rs ' + n0(l.bill_amount) + '</div>' + (ret ? '<div class="text-[11px] text-red-600 font-bold">Return Rs ' + n0(ret) + '</div>' : '') + '</div></div>' +
+    '<div class="grid grid-cols-2 gap-2 mt-3"><div><label class="text-[10px] font-bold text-slate-500">Cash</label><input id="sup_' + l.id + '_cash" type="number" inputmode="decimal" min="0" class="input" value="' + (cash || '') + '" placeholder="0" onchange="supSet(\'' + l.id + '\', \'recv_cash\', this.value)"></div>' +
+    '<div><label class="text-[10px] font-bold text-slate-500">Wallet / Bank</label><input id="sup_' + l.id + '_wallet" type="number" inputmode="decimal" min="0" class="input" value="' + (wal || '') + '" placeholder="0" onchange="supSet(\'' + l.id + '\', \'recv_wallet\', this.value)"></div></div>' + bank +
+    '<input id="sup_' + l.id + '_remarks" class="input mt-2" value="' + esc(l.remarks || '') + '" placeholder="Remarks (jaise: dukaan band thi)" onchange="supSet(\'' + l.id + '\', \'remarks\', this.value)">' +
+    '<div class="flex justify-between items-center mt-2 text-xs"><span class="font-bold ' + (baqi > 0 ? 'text-red-600' : 'text-green-700') + '">Baqi: Rs ' + n0(baqi) + '</span><span class="' + (pend ? 'text-amber-600' : 'text-green-700') + '">' + (pend ? '⏳ phone mein' : '✓ save') + '</span></div></div>';
+}
+function renderSupplierView(v){
+  let offline = OFFLINE_MODE || !supOnline(), pend = Object.keys(SUP.outbox).length;
+  let when = SUP.at ? new Date(SUP.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '-';
+  let bar = '<div class="card p-3 mb-3 flex flex-wrap items-center justify-between gap-2 text-xs"><div>' + (offline ? '<b class="text-amber-700">📴 Offline</b>' : '<b class="text-green-700">🟢 Online</b>') + ' <span class="text-slate-500">(list: ' + when + ')</span>' +
+    (pend ? ' <b class="text-amber-700">⏳ ' + pend + ' entries phone mein, net aate hi chali jayengi</b>' : ' <span class="text-green-700">✓ sab save</span>') + '</div><button onclick="supRefresh()" class="px-3 py-1.5 bg-slate-800 text-white rounded-lg font-bold">🔄 Refresh</button></div>' +
+    (SUP.msg ? '<div class="card p-3 mb-3 bg-amber-50 text-amber-900 text-xs">⚠️ ' + esc(SUP.msg) + '</div>' : '');
+  let body = SUP.passes.map(p => {
+    let ls = SUP.lines.filter(l => String(l.pass_id) === String(p.id)), d = ls.filter(l => l.kind === 'delivery'), r = ls.filter(l => l.kind === 'recovery');
+    let sec = (t, arr) => '<div class="font-bold text-sm my-2">' + t + ' <span class="text-xs font-normal text-slate-500">(' + arr.length + ')</span></div>' + (arr.map(supLineHtml).join('') || '<div class="text-xs text-slate-400 mb-3">Koi bill nahi</div>');
+    return '<div class="card p-4 mb-3 bg-slate-900 text-white"><div class="font-bold text-lg">' + esc(p.pass_no) + ' <span class="text-xs font-normal text-slate-300">' + esc(p.pass_date || '') + '</span></div><div class="text-xs text-slate-300">' + esc([p.van_no && ('Van: ' + p.van_no), p.driver_name && ('Driver: ' + p.driver_name), p.helper_name && ('Helper: ' + p.helper_name)].filter(Boolean).join('  |  ')) + '</div></div>' + sec('📦 Delivery', d) + sec('💰 Recovery', r);
+  }).join('') || '<div class="card p-8 text-center text-slate-500">🚚 Abhi aap ko koi Load Pass assign nahi hui.<div class="text-xs mt-1">Manager Load Pass banayega to yahan nazar aayegi. Phir <b>Refresh</b> dabayein.</div></div>';
+  let cash = r2(SUP.lines.reduce((a, l) => a + Number(l.recv_cash || 0), 0)), wal = {};
+  SUP.lines.forEach(l => { if(Number(l.recv_wallet || 0) > 0){ let b = SUP.banks.find(x => String(x.id) === String(l.wallet_bank_id)); let k = b ? b.name : 'Wallet'; wal[k] = r2((wal[k] || 0) + Number(l.recv_wallet)); } });
+  let foot = SUP.lines.length ? '<div class="card p-4 mt-2 bg-green-50 border border-green-200"><div class="text-xs text-slate-500">Office mein dene ka <b>Cash</b></div><div class="text-2xl font-bold">Rs ' + n0(cash) + '</div><div class="text-xs text-slate-600 mt-1">Wallet / Bank: ' + (Object.keys(wal).map(k => esc(k) + ' Rs ' + n0(wal[k])).join(' | ') || '-') + '</div></div>' : '';
+  v.innerHTML = bar + body + foot;
+}
+(function installSupplierTimers(){
+  try { setInterval(() => { if(LOGGED_IN_STAFF && isSupplier() && !OFFLINE_MODE && curTab === 'supplier'){ let a = document.activeElement; if(a && (a.tagName === 'INPUT' || a.tagName === 'SELECT')) return; supRefresh(); } }, 30000); } catch(e){}
+})();
+function lpProfIsSupplier(prof){
+  let r = (prof.staff_roles || []).find(x => String(x.id) === String(prof.staffRow.role_id));
+  return String((r ? r.name : prof.staffRow.role) || '').trim().toLowerCase() === 'supplier';
+}
+async function bootOfflineSupplier(prof){
+  if(!(await supLoadLocal())) return false;
+  OFFLINE_MODE = true; LOGGED_IN_STAFF = prof.staffRow; CURRENT_USER_ROLE = 'staff'; AUTH_UID = prof.uid; APP_READY_UID = prof.uid;
+  Object.keys(DATA).forEach(k => { DATA[k] = []; });
+  DATA.staff_roles = prof.staff_roles || [];
+  OFFLINE_SNAP_AT = SUP.at || 0;
+  refreshStaffTabs();
+  TABS = TABS.filter(t => t.id === 'supplier');
+  if(!TABS.length){ OFFLINE_MODE = false; LOGGED_IN_STAFF = null; APP_READY_UID = null; return false; }
+  curTab = 'supplier';
+  renderMainLayout();
+  renderView();
+  renderOfflineUi();
+  return true;
+}
+
 function canAccessTab(id){
   if(!LOGGED_IN_STAFF) return true;
   if(id === 'staff_mgmt' || id === 'routes') return false;
@@ -2911,11 +3043,12 @@ function refreshStaffTabs(){
 async function seedDefaultRoles(){
   let uid = await getUserId();
   if(!uid) return;
-  let all = PERM_TABS.map(p=>p.id);
+  let all = PERM_TABS.map(p=>p.id).filter(id => id !== 'supplier');
   await supa.from('staff_roles').insert([
     { user_id: uid, name: 'Booker', permissions: ['sale','orders','cust'] },
     { user_id: uid, name: 'Accountant', permissions: ['dash','purchase','history','returns','cust','banks','reports','company'] },
-    { user_id: uid, name: 'Manager', permissions: all }
+    { user_id: uid, name: 'Manager', permissions: all },
+    { user_id: uid, name: 'Supplier', permissions: ['supplier'] }
   ]);
   DATA.staff_roles = await safeLoad('staff_roles');
 }
@@ -3116,7 +3249,7 @@ async function checkUserPermissions(user){
     TABS = ADMIN_TABS;
     curTab = 'admin_dash';
   } else {
-    TABS = USER_TABS;
+    TABS = USER_TABS.filter(t => t.id !== 'supplier');
     curTab = 'dash';
   }
 
@@ -3166,6 +3299,16 @@ async function handleLogin(){
 
 async function handleLogout(){
   if(!confirm('Kya aap system se logout karna chahte hain?')) return;
+  if(LOGGED_IN_STAFF && isSupplier()){
+    if(!SUP.loaded) await supLoadLocal();
+    let pn = Object.keys(SUP.outbox).length;
+    if(pn){
+      if(OFFLINE_MODE || !supOnline()) return alert(pn + ' entries phone mein hain. Internet par sync hone ke baad logout karein.');
+      await supFlush();
+      pn = Object.keys(SUP.outbox).length;
+      if(pn) return alert(pn + ' entries sync nahi ho saki. Dobara koshish karein.');
+    }
+  }
   if(LOGGED_IN_STAFF){
     let qn = (await idbAllQ().catch(() => [])).length;
     if(qn){
@@ -3179,11 +3322,12 @@ async function handleLogout(){
   CURRENT_USER_ROLE = 'user';
   AUTH_UID = null;
   APP_READY_UID = null;
+  supReset();
   stopRealtime();
   INV_CFG_LOADED = false; INV_CFG = Object.assign({}, DEFAULT_INV_CFG); INV_FORMATS_OK = false;
   Object.keys(DATA).forEach(k => { DATA[k] = []; });
   SALE_ITEMS = []; PURCHASE_ITEMS = []; EDIT_BILL_ID = null; EDIT_STAFF_ID = null;
-  TABS = USER_TABS; curTab = 'dash';
+  TABS = USER_TABS.filter(t => t.id !== 'supplier'); curTab = 'dash';
   try { await supa.auth.signOut(); } catch(e){}
   try { await idbClearKv(); } catch(e){}
   OFFLINE_MODE = false;
@@ -3785,6 +3929,7 @@ function renderView(){
     return;
   }
 
+  if(curTab==='supplier'){ renderSupplierView(v); return; }
   if(curTab==='loadpass'){ renderLoadPassView(v); return; }
 
   // ==================== COMPANIES TAB ====================
