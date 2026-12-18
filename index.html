@@ -2730,7 +2730,7 @@ function lpSheetHtml(p){
   return '<div class="card p-5 mb-4"><div class="flex flex-wrap items-center justify-between gap-2 mb-3"><div class="flex items-center gap-3"><button onclick="lpGo(\'list\')" class="px-3 py-1.5 border rounded-lg text-sm">← List</button><h2 class="text-lg font-bold">' + esc(p.pass_no) + '</h2>' + badge + '<span class="text-xs text-slate-500">' + esc(p.pass_date || '') + '</span></div>' +
     '<div class="flex flex-wrap gap-2"><button onclick="lpPdfSummary(\'' + p.id + '\')" class="px-3 py-1.5 bg-slate-800 text-white rounded-lg text-xs font-bold">📦 Item-wise Summary (PDF)</button><button onclick="lpPdfSheet(\'' + p.id + '\')" class="px-3 py-1.5 bg-slate-800 text-white rounded-lg text-xs font-bold">🖨️ Sheet (PDF)</button>' +
     (open ? '<button onclick="lpGo(\'add\')" class="px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-bold">➕ Bill jodein</button>' + (LOGGED_IN_STAFF ? '' : '<button onclick="lpDeletePass(\'' + p.id + '\')" class="px-3 py-1.5 bg-red-600 text-white rounded-lg text-xs font-bold">🗑 Delete</button>') : '') + '</div></div>' +
-    '<div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3"><div><label class="text-[10px] font-bold text-slate-500">Supplier</label><div class="font-semibold py-1.5">' + esc(p.supplier_name || '-') + '</div></div>' + hdrIn('Helper', 'helper_name', p.helper_name) + hdrIn('Driver', 'driver_name', p.driver_name) + hdrIn('Van No', 'van_no', p.van_no) + '</div></div>' +
+    '<div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3"><div><label class="text-[10px] font-bold text-slate-500">Supplier</label><div class="font-semibold py-1.5">' + esc(p.supplier_name || '-') + '</div></div>' + hdrIn('Helper', 'helper_name', p.helper_name) + hdrIn('Driver', 'driver_name', p.driver_name) + hdrIn('Van No', 'van_no', p.van_no) + '</div>' + (p.supplier_note ? '<div class="mt-3 p-3 rounded-lg bg-amber-50 border border-amber-200 text-sm"><b>📝 Supplier ka note:</b> ' + esc(p.supplier_note) + '</div>' : '') + '</div>' +
     lpTableHtml('📦 Delivery', dl, open) + lpTableHtml('💰 Recovery', rc, open) +
     '<div class="card p-5"><div class="text-xs text-slate-500 mb-2">Wallet / Bank wasooli: ' + walTxt + '</div>' + recon + '</div>';
 }
@@ -2907,7 +2907,10 @@ function isSupplier(){
 function supReset(){ SUP = { passes: [], lines: [], banks: [], at: 0, outbox: {}, flushing: false, loading: false, loaded: false, msg: '' }; }
 const supPersistOutbox = async () => { try { await idbSetKv('supOutbox', clone(SUP.outbox)); } catch(e){} };
 const supPersistView = async () => { try { await idbSetKv('supplierView', { passes: SUP.passes, lines: SUP.lines, banks: SUP.banks, at: SUP.at }); } catch(e){} };
-function supOverlay(){ SUP.lines.forEach(l => { let o = SUP.outbox[l.id]; if(o) Object.assign(l, o, o.wallet_bank_id === '' ? { wallet_bank_id: null } : {}); }); }
+function supOverlay(){
+  SUP.lines.forEach(l => { let o = SUP.outbox[l.id]; if(o) Object.assign(l, o, o.wallet_bank_id === '' ? { wallet_bank_id: null } : {}); });
+  SUP.passes.forEach(p => { let o = SUP.outbox['pass:' + p.id]; if(o && o.supplier_note !== undefined) p.supplier_note = o.supplier_note; });
+}
 async function supLoadLocal(){
   try {
     let v = await idbGetKv('supplierView'), o = await idbGetKv('supOutbox');
@@ -2939,21 +2942,33 @@ async function supRefresh(){
 }
 async function supFlush(){
   if(SUP.flushing || !supOnline()) return;
-  let ids = Object.keys(SUP.outbox);
-  if(!ids.length) return;
+  let keys = Object.keys(SUP.outbox);
+  if(!keys.length) return;
   SUP.flushing = true;
   try {
-    let sent = {}; ids.forEach(id => { sent[id] = Object.assign({}, SUP.outbox[id]); });
-    let r = await withTimeout(supa.rpc('qnh_supplier_save', { p_updates: ids.map(id => Object.assign({ id: id }, sent[id])) }), 20000);
+    let sent = {}; keys.forEach(k => { sent[k] = Object.assign({}, SUP.outbox[k]); });
+    let lineKeys = keys.filter(k => k.indexOf('pass:') !== 0), noteKeys = keys.filter(k => k.indexOf('pass:') === 0);
+    let notes = {}; noteKeys.forEach(k => { notes[k.slice(5)] = sent[k].supplier_note || ''; });
+    let linesArg = lineKeys.map(id => Object.assign({ id: id }, sent[id]));
+    let args = { p_updates: linesArg };
+    if(noteKeys.length) args.p_notes = notes;
+    let r = await withTimeout(supa.rpc('qnh_supplier_save', args), 20000);
+    if(r.error && noteKeys.length && /p_notes|could not find|schema cache|choose the best/i.test(r.error.message || '')){
+      SUP.msg = 'Overall remarks save karne ke liye Supabase mein batch9d.sql chalayein.';
+      noteKeys = [];
+      if(!lineKeys.length) return;
+      r = await withTimeout(supa.rpc('qnh_supplier_save', { p_updates: linesArg }), 20000);
+    }
     if(r.error){ if(!isNetErr(r.error)) SUP.msg = r.error.message; return; }
     let res = r.data || {}, closedAny = false;
-    ids.forEach(id => {
-      let st = res[id];
+    keys.forEach(k => {
+      if(k.indexOf('pass:') === 0 && !noteKeys.includes(k)) return;
+      let st = res[k];
       if(st !== 'ok' && st !== 'closed') return;
       if(st === 'closed') closedAny = true;
-      let cur = SUP.outbox[id] || {};
-      Object.keys(sent[id]).forEach(f => { if(st === 'closed' || cur[f] === sent[id][f]) delete cur[f]; });
-      if(Object.keys(cur).length) SUP.outbox[id] = cur; else delete SUP.outbox[id];
+      let cur = SUP.outbox[k] || {};
+      Object.keys(sent[k]).forEach(f => { if(st === 'closed' || cur[f] === sent[k][f]) delete cur[f]; });
+      if(Object.keys(cur).length) SUP.outbox[k] = cur; else delete SUP.outbox[k];
     });
     await supPersistOutbox();
     if(closedAny) alert('Ye Load Pass band ho chuka hai. Kuch entries save nahi huin, list naye sire se aayegi.');
@@ -2974,16 +2989,44 @@ function supSet(id, field, value){
   setTimeout(() => { if(curTab === 'supplier') renderView(); }, 250);
   supFlush().then(() => { if(curTab === 'supplier') renderView(); });
 }
-function supLineHtml(l){
+function supSetNote(pid, value){
+  let p = SUP.passes.find(x => String(x.id) === String(pid));
+  if(!p) return;
+  let v = String(value || '').trim();
+  p.supplier_note = v;
+  SUP.outbox['pass:' + pid] = { supplier_note: v };
+  supPersistOutbox(); supPersistView();
+  setTimeout(() => { if(curTab === 'supplier') renderView(); }, 250);
+  supFlush().then(() => { if(curTab === 'supplier') renderView(); });
+}
+function supRowHtml(l){
   let ret = Number(l.return_amount || 0), cash = Number(l.recv_cash || 0), wal = Number(l.recv_wallet || 0);
-  let baqi = r2(Number(l.bill_amount || 0) - ret - cash - wal), pend = !!SUP.outbox[l.id];
-  let bank = wal > 0 ? '<select class="input mt-2" onchange="supSet(\'' + l.id + '\', \'wallet_bank_id\', this.value)"><option value="">Kaun sa wallet / bank?</option>' + SUP.banks.map(b => '<option value="' + b.id + '"' + (String(b.id) === String(l.wallet_bank_id) ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('') + '</select>' : '';
-  return '<div class="card p-4 mb-3"><div class="flex justify-between items-start gap-2"><div><div class="font-mono text-xs font-bold text-slate-500">' + esc(l.invoice_no) + '</div><div class="font-bold">' + esc(l.customer_name || '-') + '</div><div class="text-xs text-slate-400">' + esc(l.area || '') + '</div></div>' +
-    '<div class="text-right"><div class="text-[11px] text-slate-500">Bill</div><div class="font-bold">Rs ' + n0(l.bill_amount) + '</div>' + (ret ? '<div class="text-[11px] text-red-600 font-bold">Return Rs ' + n0(ret) + '</div>' : '') + '</div></div>' +
-    '<div class="grid grid-cols-2 gap-2 mt-3"><div><label class="text-[10px] font-bold text-slate-500">Cash</label><input id="sup_' + l.id + '_cash" type="number" inputmode="decimal" min="0" class="input" value="' + (cash || '') + '" placeholder="0" onchange="supSet(\'' + l.id + '\', \'recv_cash\', this.value)"></div>' +
-    '<div><label class="text-[10px] font-bold text-slate-500">Wallet / Bank</label><input id="sup_' + l.id + '_wallet" type="number" inputmode="decimal" min="0" class="input" value="' + (wal || '') + '" placeholder="0" onchange="supSet(\'' + l.id + '\', \'recv_wallet\', this.value)"></div></div>' + bank +
-    '<input id="sup_' + l.id + '_remarks" class="input mt-2" value="' + esc(l.remarks || '') + '" placeholder="Remarks (jaise: dukaan band thi)" onchange="supSet(\'' + l.id + '\', \'remarks\', this.value)">' +
-    '<div class="flex justify-between items-center mt-2 text-xs"><span class="font-bold ' + (baqi > 0 ? 'text-red-600' : 'text-green-700') + '">Baqi: Rs ' + n0(baqi) + '</span><span class="' + (pend ? 'text-amber-600' : 'text-green-700') + '">' + (pend ? '⏳ phone mein' : '✓ save') + '</span></div></div>';
+  let baqi = r2(Number(l.bill_amount || 0) - ret - cash - wal), pend = !!SUP.outbox[l.id], bg = pend ? 'bg-amber-50' : 'bg-white';
+  let bank = wal > 0 ? '<select class="input !py-1 !px-1 !text-[11px] mt-1" style="width:112px" onchange="supSet(\'' + l.id + '\', \'wallet_bank_id\', this.value)"><option value="">Kaun sa wallet?</option>' + SUP.banks.map(b => '<option value="' + b.id + '"' + (String(b.id) === String(l.wallet_bank_id) ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('') + '</select>' : '';
+  return '<tr class="border-b align-top ' + bg + '">' +
+    '<td class="p-2 ' + bg + '" style="position:sticky;left:0;z-index:1;background:' + (pend ? '#fffbeb' : '#fff') + ';min-width:130px;max-width:170px"><div class="font-bold text-sm leading-tight">' + esc(l.customer_name || '-') + '</div><div class="text-[10px] text-slate-400 leading-tight">' + esc(l.area || '') + '</div><div class="font-mono text-[10px] text-slate-500">' + esc(l.invoice_no) + '</div></td>' +
+    '<td class="p-2 text-right whitespace-nowrap"><div class="font-bold">' + n0(l.bill_amount) + '</div>' + (ret ? '<div class="text-[10px] text-red-600 font-bold">Return ' + n0(ret) + '</div>' : '') + '</td>' +
+    '<td class="p-2"><input id="sup_' + l.id + '_cash" type="number" inputmode="decimal" min="0" class="input !py-1.5 !px-2 text-right" style="width:86px" value="' + (cash || '') + '" placeholder="0" onchange="supSet(\'' + l.id + '\', \'recv_cash\', this.value)"></td>' +
+    '<td class="p-2"><input id="sup_' + l.id + '_wallet" type="number" inputmode="decimal" min="0" class="input !py-1.5 !px-2 text-right" style="width:86px" value="' + (wal || '') + '" placeholder="0" onchange="supSet(\'' + l.id + '\', \'recv_wallet\', this.value)">' + bank + '</td>' +
+    '<td class="p-2"><input id="sup_' + l.id + '_remarks" class="input !py-1.5 !px-2" style="width:160px" value="' + esc(l.remarks || '') + '" placeholder="Remarks" onchange="supSet(\'' + l.id + '\', \'remarks\', this.value)"></td>' +
+    '<td class="p-2 text-right whitespace-nowrap font-bold ' + (baqi > 0 ? 'text-red-600' : 'text-green-700') + '">' + n0(baqi) + '</td>' +
+    '<td class="p-2 text-center text-sm ' + (pend ? 'text-amber-600' : 'text-green-700') + '" title="' + (pend ? 'Phone mein hai, net aate hi chali jayegi' : 'Save ho gaya') + '">' + (pend ? '⏳' : '✓') + '</td></tr>';
+}
+function supTableHtml(title, arr){
+  let sum = k => r2(arr.reduce((a, l) => a + Number(l[k] || 0), 0));
+  let bill = sum('bill_amount'), ret = sum('return_amount'), cash = sum('recv_cash'), wal = sum('recv_wallet');
+  return '<div class="card p-0 mb-4 overflow-hidden"><div class="p-3 border-b bg-slate-50 font-bold text-sm">' + title + ' <span class="text-xs font-normal text-slate-500">(' + arr.length + ')</span></div>' +
+    '<div class="overflow-x-auto"><table class="w-full text-sm" style="min-width:700px"><thead class="bg-slate-900 text-white text-[11px]"><tr><th class="p-2 text-left" style="position:sticky;left:0;z-index:2;background:#0f172a">Customer</th><th class="p-2 text-right">Bill</th><th class="p-2">Cash</th><th class="p-2">Wallet</th><th class="p-2 text-left">Remarks</th><th class="p-2 text-right">Baqi</th><th class="p-2">Save</th></tr></thead><tbody>' +
+    (arr.map(supRowHtml).join('') || '<tr><td colspan="7" class="p-5 text-center text-slate-400 text-xs">Koi bill nahi</td></tr>') +
+    '</tbody><tfoot class="bg-slate-50 font-bold text-xs"><tr><td class="p-2" style="position:sticky;left:0;z-index:1;background:#f8fafc">Total</td><td class="p-2 text-right">' + n0(bill) + '</td><td class="p-2 text-center">' + n0(cash) + '</td><td class="p-2 text-center">' + n0(wal) + '</td><td class="p-2"></td><td class="p-2 text-right">' + n0(r2(bill - ret - cash - wal)) + '</td><td></td></tr></tfoot></table></div></div>';
+}
+function supPassFootHtml(p, ls){
+  let cash = r2(ls.reduce((a, l) => a + Number(l.recv_cash || 0), 0)), wal = {};
+  ls.forEach(l => { if(Number(l.recv_wallet || 0) > 0){ let b = SUP.banks.find(x => String(x.id) === String(l.wallet_bank_id)); let k = b ? b.name : 'Wallet'; wal[k] = r2((wal[k] || 0) + Number(l.recv_wallet)); } });
+  return '<div class="card p-4 mb-5 bg-green-50 border border-green-200"><div class="flex flex-wrap items-end justify-between gap-3"><div><div class="text-xs text-slate-500">Office ko dene wala <b>Cash</b> (' + esc(p.pass_no) + ')</div><div class="text-3xl font-bold">Rs ' + n0(cash) + '</div></div>' +
+    '<div class="text-xs text-slate-600">Wallet / Bank: ' + (Object.keys(wal).map(k => esc(k) + ' Rs ' + n0(wal[k])).join(' | ') || '-') + '</div></div>' +
+    '<label class="text-[11px] font-bold text-slate-500 mt-3 block">Overall remarks (poori Load Pass ke baare mein)</label>' +
+    '<textarea id="sup_note_' + p.id + '" rows="3" class="input mt-1" placeholder="Jaise: do dukaan band thin, ek customer ne kal ka kaha..." onchange="supSetNote(\'' + p.id + '\', this.value)">' + esc(p.supplier_note || '') + '</textarea></div>';
 }
 function renderSupplierView(v){
   let offline = OFFLINE_MODE || !supOnline(), pend = Object.keys(SUP.outbox).length;
@@ -2992,14 +3035,11 @@ function renderSupplierView(v){
     (pend ? ' <b class="text-amber-700">⏳ ' + pend + ' entries phone mein, net aate hi chali jayengi</b>' : ' <span class="text-green-700">✓ sab save</span>') + '</div><button onclick="supRefresh()" class="px-3 py-1.5 bg-slate-800 text-white rounded-lg font-bold">🔄 Refresh</button></div>' +
     (SUP.msg ? '<div class="card p-3 mb-3 bg-amber-50 text-amber-900 text-xs">⚠️ ' + esc(SUP.msg) + '</div>' : '');
   let body = SUP.passes.map(p => {
-    let ls = SUP.lines.filter(l => String(l.pass_id) === String(p.id)), d = ls.filter(l => l.kind === 'delivery'), r = ls.filter(l => l.kind === 'recovery');
-    let sec = (t, arr) => '<div class="font-bold text-sm my-2">' + t + ' <span class="text-xs font-normal text-slate-500">(' + arr.length + ')</span></div>' + (arr.map(supLineHtml).join('') || '<div class="text-xs text-slate-400 mb-3">Koi bill nahi</div>');
-    return '<div class="card p-4 mb-3 bg-slate-900 text-white"><div class="font-bold text-lg">' + esc(p.pass_no) + ' <span class="text-xs font-normal text-slate-300">' + esc(p.pass_date || '') + '</span></div><div class="text-xs text-slate-300">' + esc([p.van_no && ('Van: ' + p.van_no), p.driver_name && ('Driver: ' + p.driver_name), p.helper_name && ('Helper: ' + p.helper_name)].filter(Boolean).join('  |  ')) + '</div></div>' + sec('📦 Delivery', d) + sec('💰 Recovery', r);
+    let ls = SUP.lines.filter(l => String(l.pass_id) === String(p.id));
+    return '<div class="card p-4 mb-3 bg-slate-900 text-white"><div class="font-bold text-lg">' + esc(p.pass_no) + ' <span class="text-xs font-normal text-slate-300">' + esc(p.pass_date || '') + '</span></div><div class="text-xs text-slate-300">' + esc([p.van_no && ('Van: ' + p.van_no), p.driver_name && ('Driver: ' + p.driver_name), p.helper_name && ('Helper: ' + p.helper_name)].filter(Boolean).join('  |  ')) + '</div></div>' +
+      supTableHtml('📦 Delivery', ls.filter(l => l.kind === 'delivery')) + supTableHtml('💰 Recovery', ls.filter(l => l.kind === 'recovery')) + supPassFootHtml(p, ls);
   }).join('') || '<div class="card p-8 text-center text-slate-500">🚚 Abhi aap ko koi Load Pass assign nahi hui.<div class="text-xs mt-1">Manager Load Pass banayega to yahan nazar aayegi. Phir <b>Refresh</b> dabayein.</div></div>';
-  let cash = r2(SUP.lines.reduce((a, l) => a + Number(l.recv_cash || 0), 0)), wal = {};
-  SUP.lines.forEach(l => { if(Number(l.recv_wallet || 0) > 0){ let b = SUP.banks.find(x => String(x.id) === String(l.wallet_bank_id)); let k = b ? b.name : 'Wallet'; wal[k] = r2((wal[k] || 0) + Number(l.recv_wallet)); } });
-  let foot = SUP.lines.length ? '<div class="card p-4 mt-2 bg-green-50 border border-green-200"><div class="text-xs text-slate-500">Office mein dene ka <b>Cash</b></div><div class="text-2xl font-bold">Rs ' + n0(cash) + '</div><div class="text-xs text-slate-600 mt-1">Wallet / Bank: ' + (Object.keys(wal).map(k => esc(k) + ' Rs ' + n0(wal[k])).join(' | ') || '-') + '</div></div>' : '';
-  v.innerHTML = bar + body + foot;
+  v.innerHTML = bar + body;
 }
 (function installSupplierTimers(){
   try { setInterval(() => { if(LOGGED_IN_STAFF && isSupplier() && !OFFLINE_MODE && curTab === 'supplier'){ let a = document.activeElement; if(a && (a.tagName === 'INPUT' || a.tagName === 'SELECT')) return; supRefresh(); } }, 30000); } catch(e){}
